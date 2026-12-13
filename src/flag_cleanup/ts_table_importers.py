@@ -12,10 +12,13 @@ table by literals only. Anything unresolved or unexplained holds.
   (:func:`flag_cleanup.cross_file_ts._resolve`: relative paths, tsconfig
   ``paths``, workspace packages). One that resolves to the declaring file, or to
   a barrel that re-exports it, is an importer. One that resolves to nothing is
-  harmless only when it is provably an external package
+  harmless when it is provably an external package
   (:func:`~flag_cleanup.cross_file_ts.package_outside`: no config can alias it,
   no workspace names it) or a relative path that names no module of the table;
-  otherwise it holds.
+  otherwise it may be any module carrying the table (a ``paths`` entry of a
+  config that is not installed, an alias, a hoisted install), and is read as
+  a load of each of them: what it binds is followed like an importer's, and a
+  re-export of all of it, or of a name the table is carried under, holds.
 * A load whose module cannot be read (``import(expr)``, ``require(expr)``,
   a ``createRequire`` function called with either) may load ANY module, the
   table's from another package too: Node resolves a relative path across
@@ -27,14 +30,15 @@ table by literals only. Anything unresolved or unexplained holds.
   anywhere in the checkout holds.
 * In an importer, a named import must be read as ``N.lit``, ``N['lit']`` or
   ``N[CONST]``; a namespace import ``NS`` only as ``NS.NAME.lit`` (and
-  ``NS.other``); everything else holds, and so does ``eval``, ``Function`` or
-  ``with`` in the importer.
+  ``NS.other``, and called: ``NS()`` reads none of it); everything else
+  holds, and so does ``eval``, ``Function`` or ``with`` in the importer.
 * Any other file that is not TS/JS, a component, or inert prose and that names
   the declaring module's path or package holds.
 """
 
 from __future__ import annotations
 
+import contextvars
 import os
 import re
 from collections.abc import Iterator
@@ -124,6 +128,9 @@ class _Unit:
     root: Node
     shift: int  # byte offset of the code within ``text``
     whole: bool  # the code IS the file (not a block)
+    #: An MDX ESM block whose end could not be found: it runs to the end of
+    #: the document, so its string, regex and comment text may be prose.
+    doubtful: bool = False
 
 
 def _units(repo_dir: str, files: dict[str, tuple[str, Node]]) -> tuple[list[_Unit], str | None]:
@@ -135,11 +142,14 @@ def _units(repo_dir: str, files: dict[str, tuple[str, Node]]) -> tuple[list[_Uni
             text = location.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return units, f"{location} cannot be read"
-        regions = cross_file_ts._script_regions(str(location), text)
+        doubtful: set[int] = set()
+        regions = _code_regions(str(location), text, doubtful)
         outside = text
         if regions is not None:
             pieces, at = [], 0
-            for tag, _start, end in regions:
+            for tag, start, end in regions:
+                if start in doubtful:
+                    continue  # code that may be prose: its loads count here too
                 pieces.append(text[at:tag])
                 at = end
             pieces.append(text[at:])
@@ -153,8 +163,33 @@ def _units(repo_dir: str, files: dict[str, tuple[str, Node]]) -> tuple[list[_Uni
         for _tag, start, end in regions:
             code = text[start:end]
             if code.strip():
-                units.append(_Unit(str(location), text, ts_syntax._parse(code, "ts"), len(text[:start].encode("utf-8")), False))
+                # MDX's ESM is JavaScript with JSX; a script block is read as TypeScript.
+                grammar = "tsx" if str(location).endswith(".mdx") else "ts"
+                units.append(_Unit(str(location), text, ts_syntax._parse(code, grammar), len(text[:start].encode("utf-8")), False, start in doubtful))
     return units, None
+
+
+def _code_regions(path: str, text: str, doubtful: set[int] | None = None) -> list[tuple[int, int, int]] | None:
+    """``cross_file_ts._script_regions``, plus an MDX document's ESM blocks
+    (``import``/``export`` at the top level, :func:`cross_file_ts._mdx_layout`),
+    which are code with no tag (``tag`` is ``start``). In order. ``doubtful``
+    (when given) collects the start of each ESM block whose end the lexer
+    could not find."""
+    regions = cross_file_ts._script_regions(path, text)
+    if regions is None or not path.endswith(".mdx"):
+        return regions
+    esm = [(start, start, end) for start, end, kind in cross_file_ts._mdx_layout(text, doubtful) if kind == "code"]
+    return sorted(regions + esm)
+
+
+def _jsx_unread(unit: "_Unit") -> bool:
+    """Whether a component block read as TypeScript may hold JSX (``</``,
+    ``/>``): that grammar lexes JSX as regex, string or comment text even in
+    a parse with no error, so none of that text may be skipped."""
+    if unit.whole or unit.path.endswith(".mdx"):
+        return False
+    code = unit.root.text  # root-text-ok: a containment test, no offsets
+    return b"</" in code or b"/>" in code
 
 
 def hold_reason(
@@ -268,11 +303,21 @@ def hold_reason(
     if "unit_paths" not in cache:
         cache["unit_paths"] = frozenset(_real(unit.path) for unit in units)
     built = _BuiltPaths(carrying, packages, cache["unit_paths"])
+    by_path: dict[str, list[_Unit]] = {}
     for unit in units:
-        with cross_file_ts.keeping_package_answers(cache.setdefault("package_answers", {})):
-            why = _unit_reason(unit, repo_dir, resolve, carrying, stems, declaring, use, cache["aliases"], built)
-        if why is not None:
-            return why
+        by_path.setdefault(_real(unit.path), []).append(unit)
+    why = _module_object(carrying, by_path)
+    if why is not None:
+        return why
+    token = _CARRIED_EXPORTS.set(_carried_exports(carrying, by_path, resolve))
+    try:
+        for unit in units:
+            with cross_file_ts.keeping_package_answers(cache.setdefault("package_answers", {})):
+                why = _unit_reason(unit, repo_dir, resolve, carrying, stems, declaring, use, cache["aliases"], built)
+            if why is not None:
+                return why
+    finally:
+        _CARRIED_EXPORTS.reset(token)
     folders: dict[str, set[str]] = {}
     for module in (*carrying, _real(declaring)):
         folders.setdefault(Path(module).stem, set()).add(Path(module).parent.name)
@@ -281,6 +326,241 @@ def hold_reason(
     if asked not in cache:
         cache[asked] = _other_files(repo_dir, declaring, stems, folders, modules, packages)
     return cache[asked]
+
+
+def _module_object(carrying: dict[str, set[str]], by_path: dict[str, list["_Unit"]]) -> str | None:
+    """Why a carrying module may read the table through its own module
+    object, else ``None``.
+
+    Under CommonJS emit ``this`` at the top level, ``module`` and ``exports``
+    ARE the module object, and a function called through the module
+    (``ns.pick(k)``) gets it as ``this``: ``Object.values(module.exports)``
+    reaches the table even from a function imported by name. Calls through
+    the module hold where they are made (:func:`_called`); here, any free
+    ``this``, ``module`` or ``exports`` in a carrying module holds, with no
+    value followed. The one use let through is a write that discards its
+    value: ``module.exports = v``, ``module.exports.x = v``, ``exports.x = v``
+    as a statement (it reads no property). A carrying module that cannot be
+    read holds."""
+    for module in carrying:
+        units = by_path.get(module)
+        if not units:
+            return f"{module} carries the table and cannot be read for its module object"
+        for unit in units:
+            for node in ts_syntax._walk(unit.root):
+                if node.type == "this":
+                    named = "this"
+                elif (
+                    node.type in ("identifier", "shorthand_property_identifier") and node.child_count == 0
+                    and _text(node) in ("module", "exports") and not _export_write(node)
+                    and not ts_table_reads.type_only(node)
+                ):
+                    named = _text(node)
+                else:
+                    continue
+                line = unit.text.encode("utf-8")[: node.start_byte + unit.shift].count(b"\n") + 1
+                return (
+                    f"`{named}` in {unit.path} (line {line}) may be the module object carrying the table "
+                    "(under CommonJS emit), which may be read whole"
+                )
+    return None
+
+
+def _export_write(node: Node) -> bool:
+    """Whether ``node`` (``module`` or ``exports``) only opens a write whose
+    value is discarded: ``module.exports = v;``, ``module.exports.x = v;``,
+    ``exports.x = v;``."""
+
+    def member_of(inner: Node, prop: str | None) -> Node | None:
+        holder = inner.parent
+        if holder is None or holder.type != "member_expression" or holder.child_by_field_name("object") != inner:
+            return None
+        name = holder.child_by_field_name("property")
+        if name is None or name.type != "property_identifier" or (prop is not None and _text(name) != prop):
+            return None
+        if _text(name) == "__proto__" or _escaped(name):
+            return None  # a store of the module's prototype: its members get the module as `this`
+        return holder
+
+    def written(target: Node) -> bool:
+        assignment = target.parent
+        return (
+            assignment is not None and assignment.type == "assignment_expression"
+            and assignment.child_by_field_name("left") == target
+            and assignment.parent is not None and assignment.parent.type == "expression_statement"
+        )
+
+    if node.type != "identifier":
+        return False
+    if _text(node) == "exports":
+        member = member_of(node, None)
+        return member is not None and written(member)
+    exports = member_of(node, "exports")
+    if exports is None:
+        return False
+    if written(exports):
+        value = exports.parent.child_by_field_name("right")
+        # `module.exports = { __proto__: x }` sets the module's prototype.
+        return value is None or not any(
+            "__proto__" in _text(key).strip("'\"") or _escaped(key)
+            for part in value.named_children if part.type == "pair" and (key := part.child_by_field_name("key")) is not None
+        )
+    member = member_of(exports, None)
+    return member is not None and written(member)
+
+
+#: Every name a carrying module exports, while :func:`hold_reason` reads the
+#: units; ``None`` when that set is open (or outside a proof).
+_CARRIED_EXPORTS: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar("_CARRIED_EXPORTS", default=None)
+
+#: Members a module object may have without exporting them: a CommonJS
+#: ``exports`` inherits ``Object.prototype`` (``ns.valueOf()`` is the module
+#: itself), and an ESM namespace (null prototype) cannot be told from it.
+#: ``call``/``apply``/``bind`` and ``default`` (interop) for safety.
+_INHERITED = _OBJECT_MEMBERS | frozenset({"call", "apply", "bind", "default"})
+
+
+def _carried_exports(carrying: dict[str, set[str]], by_path: dict[str, list["_Unit"]], resolve) -> frozenset[str] | None:
+    """Every name any carrying module exports, or ``None`` when one of them
+    may export a name this cannot list: a module that cannot be read,
+    ``export *`` of one whose names are open (a package, a specifier nothing
+    resolves), ``export =``, a CommonJS store under a computed key, or
+    ``module.exports =`` anything but an object literal of static keys and
+    no spread. Followed through ``export *`` of modules it reads."""
+    names: set[str] = set()
+    seen: set[str] = set()
+    queue = list(carrying)
+    while queue:
+        module = queue.pop()
+        if module in seen:
+            continue
+        seen.add(module)
+        units = by_path.get(module)
+        if not units:
+            return None
+        for unit in units:
+            found = _exported_names(unit)
+            if found is None:
+                return None
+            listed, stars = found
+            names |= listed
+            for spec in stars:
+                target = resolve(unit.path, spec)
+                if target is None:
+                    return None
+                queue.append(_real(target))
+    return frozenset(names)
+
+
+def _exported_names(unit: "_Unit") -> tuple[set[str], list[str]] | None:
+    """``(names, specifiers of export *)`` a unit exports, over-approximated
+    (a type, a pattern's default value counts too), or ``None`` when open:
+    also when a name is spelled with an escape, or a store names
+    ``__proto__``."""
+    names: set[str] = set()
+    stars: list[str] = []
+
+    def bound(pattern: Node) -> None:
+        if pattern.type == "identifier":
+            names.add(_text(pattern))
+            return
+        for part in ts_syntax._walk(pattern):
+            if part.type in ("identifier", "shorthand_property_identifier_pattern"):
+                names.add(_text(part))
+
+    for node in ts_syntax._walk(unit.root):
+        if node.type == "export_statement":
+            source = node.child_by_field_name("source")
+            if source is not None and _string_value(source) is None:
+                return None
+            star = any(c.type == "*" for c in node.children)
+            space = next((c for c in node.named_children if c.type == "namespace_export"), None)
+            if space is not None:
+                inner = next((c for c in space.named_children), None)
+                if inner is None:
+                    return None
+                names.add(_text(inner).strip("'\""))
+            elif star:
+                stars.append(_string_value(source))
+            if any(c.type == "default" for c in node.children):
+                names.add("default")
+            for clause in node.named_children:
+                if clause.type == "export_clause":
+                    for part in clause.named_children:
+                        inner, alias = part.child_by_field_name("name"), part.child_by_field_name("alias")
+                        if part.type == "export_specifier" and inner is not None:
+                            names.add(_text(alias if alias is not None else inner).strip("'\""))
+            declaration = node.child_by_field_name("declaration")
+            if declaration is not None:
+                if declaration.type in ("lexical_declaration", "variable_declaration"):
+                    for declarator in declaration.named_children:
+                        name = declarator.child_by_field_name("name") if declarator.type == "variable_declarator" else None
+                        if name is not None:
+                            bound(name)
+                else:
+                    name = declaration.child_by_field_name("name")
+                    if name is not None:
+                        names.add(_text(name))
+                    else:
+                        # `export import x = …`, `export declare …`: every
+                        # name in it, more than it exports.
+                        names.update(_text(n) for n in ts_syntax._walk(declaration) if n.type in ("identifier", "type_identifier"))
+        elif node.type == "export_assignment":
+            return None  # `export = x`: whatever `x` holds
+        elif node.type == "assignment_expression":
+            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+            target = _text(left) if left is not None else ""
+            if target in ("module.exports", "exports"):
+                if right is None or right.type != "object":
+                    return None
+                for part in right.named_children:
+                    if part.type == "shorthand_property_identifier":
+                        names.add(_text(part))
+                    elif part.type in ("pair", "method_definition"):
+                        key = part.child_by_field_name("key") if part.type == "pair" else part.child_by_field_name("name")
+                        if key is None or key.type not in ("property_identifier", "string", "number"):
+                            return None
+                        names.add(_text(key).strip("'\""))
+                    elif part.type != "comment":
+                        return None  # a spread, a computed key
+            elif left is not None and left.type in ("member_expression", "subscript_expression"):
+                holder = left.child_by_field_name("object")
+                if holder is not None and _text(holder) in ("module.exports", "exports"):
+                    if left.type == "member_expression":
+                        prop = left.child_by_field_name("property")
+                        names.add(_text(prop) if prop is not None else "")
+                    else:
+                        key = left.child_by_field_name("index")
+                        value = _string_value(key) if key is not None else None
+                        if value is None:
+                            return None
+                        names.add(value)
+    if any("\\" in name for name in names) or "__proto__" in names:
+        # A name spelled with an escape is not the text recorded; a store
+        # of `__proto__` hands the module another object's members.
+        return None
+    return names, stars
+
+
+def _foreign(prop: Node) -> bool:
+    """Whether a member called through a carrying module's namespace names
+    nothing any carrying module has: a static name, not escaped, in no
+    carrying module's (closed) export set and not one a module object may
+    inherit. Such a call reads nothing of the module."""
+    carried = _CARRIED_EXPORTS.get()
+    return (
+        carried is not None and prop.type == "property_identifier" and not _escaped(prop)
+        and _text(prop) not in carried and _text(prop) not in _INHERITED
+    )
+
+
+def _called(member: Node) -> bool:
+    """Whether ``member`` (``o.m``) is called on ``o``: ``o.m(…)``,
+    ``o.m?.(…)``, ``(o.m)(…)``, ``o.m`…` ``. The call hands ``o`` to ``m`` as
+    ``this``."""
+    top = _outer(member)
+    call = top.parent
+    return call is not None and call.type == "call_expression" and call.child_by_field_name("function") == top
 
 
 def _stems(path: str) -> set[str]:
@@ -1110,6 +1390,113 @@ def _specs(unit: _Unit) -> Iterator[tuple[Node, str | _Unreadable]]:
                         yield call, UNREADABLE if value is None else value
 
 
+def _bind_import(
+    node: Node, unit: _Unit, wanted: set[str], module: str | None, namespaces: dict[str, set[str]],
+    locals_: set[str], binders: set[int], dual: dict[str, set[str]] | None = None,
+) -> str | None:
+    """Bind what an import statement of a carrying module (``module``;
+    ``None``: any module) hands over, or say why that cannot be followed.
+    A default that may be either the table or the whole module goes to
+    ``dual``."""
+    whole = _namespace_names(wanted, module)
+    escaped = _escaped_name_in(node)
+    if escaped is not None:
+        return f"an import of the module in {unit.path} names `{_text(escaped)}` with an escape"
+    if _string_names(node):
+        return f"an import of the module in {unit.path} names an export by a string"
+    for clause in node.named_children:
+        if clause.type == "import_require_clause":
+            ident = next((c for c in clause.named_children if c.type == "identifier"), None)
+            if ident is not None:
+                namespaces[_text(ident)] = whole
+                binders.add(ident.id)
+            continue
+        if clause.type != "import_clause":
+            continue
+        for item in clause.named_children:
+            if item.type == "identifier":
+                # A default import: the table only if the module hands it
+                # on as `default`, or the whole module where it may be
+                # CommonJS (interop's default is `module.exports`).
+                if _both_defaults(wanted, whole):
+                    why = _dual(_text(item), whole, dual, unit)
+                    if why is not None:
+                        return why
+                    binders.add(item.id)
+                elif "default" in wanted:
+                    locals_.add(_text(item))
+                    binders.add(item.id)
+                elif _DEFAULT_IS_MODULE in whole:
+                    namespaces[_text(item)] = whole
+                    binders.add(item.id)
+                continue
+            if item.type not in ("namespace_import", "named_imports"):
+                return f"an import clause in {unit.path} that is not understood"
+            if item.type == "namespace_import":
+                ident = next((c for c in item.named_children if c.type == "identifier"), None)
+                if ident is not None:
+                    namespaces[_text(ident)] = whole
+                    binders.add(ident.id)
+            elif item.type == "named_imports":
+                for part in item.named_children:
+                    if part.type != "import_specifier":
+                        continue
+                    inner, alias = part.child_by_field_name("name"), part.child_by_field_name("alias")
+                    if inner is None:
+                        continue
+                    local = alias or inner
+                    if _text(inner) == "default" and _both_defaults(wanted, whole):
+                        why = _dual(_text(local), whole, dual, unit)
+                        if why is not None:
+                            return why
+                    elif _text(inner) in wanted:
+                        locals_.add(_text(local))
+                    elif _text(inner) == "default" and _DEFAULT_IS_MODULE in whole:
+                        namespaces[_text(local)] = whole  # `{ default as d }`: the whole module
+                    else:
+                        continue
+                    binders.add(local.id)
+                    binders.add(inner.id)
+    return None
+
+
+def _unknown_module(
+    node: Node, unit: _Unit, spec: str, every_name: set[str], returns: dict[int, str],
+    namespaces: dict[str, set[str]], loaded: dict[str, str], locals_: set[str], binders: set[int],
+    dual: dict[str, set[str]] | None = None,
+) -> str | None:
+    """Bind what a load of ``spec``, which nothing resolves and nothing proves
+    external, hands over, read as a load of any module carrying the table, or
+    say why that cannot be followed. ``every_name`` is every name a module
+    carries the table under.
+
+    A replacement (``vi.mock(spec, …)``) loads nothing; its factory's loads
+    are yielded apart. A re-export holds when it may hand the table on: all of
+    the module (``export *``), a name the table is carried under, or a default
+    that may be the whole module; and so does one naming an export by a string
+    or with an escape, which no name can be compared with. The fixpoint never
+    carried it on, so no importer of this file is read for it."""
+    if _mock_api(node) == "mock":
+        return None
+    if node.type == "call_expression":
+        return _load_result(node, unit, every_name, None, returns, namespaces, loaded, locals_, binders, dual)
+    if node.type == "import_statement":
+        return _bind_import(node, unit, every_name, None, namespaces, locals_, binders, dual)
+    escaped = _escaped_name_in(node)
+    if escaped is not None:
+        return f"a re-export of `{spec}` in {unit.path}, which cannot be resolved, names `{_text(escaped)}` with an escape"
+    if _string_names(node):
+        return f"a re-export of `{spec}` in {unit.path}, which cannot be resolved, names an export by a string"
+    form = _export_form(node)
+    whole = _namespace_names(every_name, None)
+    if form is None or any(
+        imported == "*" or imported in every_name or (imported == "default" and _DEFAULT_IS_MODULE in whole)
+        for imported, _ in form[1]
+    ):
+        return f"`{spec}` in {unit.path} cannot be resolved and is not provably an external package"
+    return None
+
+
 def _table_use(keys):
     """The default test of a use of a table: a literal read, or one by a key ``keys`` proves."""
 
@@ -1138,6 +1525,9 @@ def _unit_reason(
     #: The objects a mock factory of a carrying module returns, by node id:
     #: the module that mock replaces.
     returns: dict[int, str] = {}
+    #: Defaults of a module nothing resolves that may be the table or the
+    #: whole module: each use must pass both readings.
+    dual: dict[str, set[str]] = {}
     makers = _require_makers(unit.root)
     #: Every name a module carries the table under: what a load of a module
     #: this cannot read may hand over.
@@ -1150,7 +1540,7 @@ def _unit_reason(
                 continue  # a path built from the file's own directory, to no module of the table
             # Any module, the table's from another package too: read its
             # result as each carrying module's namespace.
-            why = _load_result(node, unit, every_name, None, returns, namespaces, loaded, locals_, binders)
+            why = _load_result(node, unit, every_name, None, returns, namespaces, loaded, locals_, binders, dual)
             if why is not None:
                 return why
             continue
@@ -1174,9 +1564,17 @@ def _unit_reason(
                 module = mapped[0]
         if module is None:
             # A specifier nothing resolves, wherever it stands: Node, a hoisted
-            # install or an alias may still send it to the table.
-            if not _provably_elsewhere(unit.path, spec, repo_dir, carrying, aliases=aliases, built=built):
-                return f"`{spec}` in {unit.path} cannot be resolved and is not provably an external package"
+            # install, an alias or a `paths` entry of a config this cannot read
+            # may still send it to the table.
+            if _provably_elsewhere(unit.path, spec, repo_dir, carrying, aliases=aliases, built=built):
+                continue
+            # So it is read as a load of every module carrying the table, as a
+            # load this cannot read is: what it binds is followed, and holds
+            # unless it is no name the table is carried under or is read by
+            # literals.
+            why = _unknown_module(node, unit, spec, every_name, returns, namespaces, loaded, locals_, binders, dual)
+            if why is not None:
+                return why
             continue
         if module not in carrying:
             continue
@@ -1195,57 +1593,10 @@ def _unit_reason(
             continue
         if node.type != "import_statement":
             continue  # a re-export: followed by the fixpoint
-        whole = _namespace_names(wanted, module)
-        escaped = _escaped_name_in(node)
-        if escaped is not None:
-            return f"an import of the module in {unit.path} names `{_text(escaped)}` with an escape"
-        if _string_names(node):
-            return f"an import of the module in {unit.path} names an export by a string"
-        for clause in node.named_children:
-            if clause.type == "import_require_clause":
-                ident = next((c for c in clause.named_children if c.type == "identifier"), None)
-                if ident is not None:
-                    namespaces[_text(ident)] = whole
-                    binders.add(ident.id)
-                continue
-            if clause.type != "import_clause":
-                continue
-            for item in clause.named_children:
-                if item.type == "identifier":
-                    # A default import: the table only if the module hands it
-                    # on as `default`, or the whole module where it may be
-                    # CommonJS (interop's default is `module.exports`).
-                    if "default" in wanted:
-                        locals_.add(_text(item))
-                        binders.add(item.id)
-                    elif _DEFAULT_IS_MODULE in whole:
-                        namespaces[_text(item)] = whole
-                        binders.add(item.id)
-                    continue
-                if item.type not in ("namespace_import", "named_imports"):
-                    return f"an import clause in {unit.path} that is not understood"
-                if item.type == "namespace_import":
-                    ident = next((c for c in item.named_children if c.type == "identifier"), None)
-                    if ident is not None:
-                        namespaces[_text(ident)] = whole
-                        binders.add(ident.id)
-                elif item.type == "named_imports":
-                    for part in item.named_children:
-                        if part.type != "import_specifier":
-                            continue
-                        inner, alias = part.child_by_field_name("name"), part.child_by_field_name("alias")
-                        if inner is None:
-                            continue
-                        local = alias or inner
-                        if _text(inner) in wanted:
-                            locals_.add(_text(local))
-                        elif _text(inner) == "default" and _DEFAULT_IS_MODULE in whole:
-                            namespaces[_text(local)] = whole  # `{ default as d }`: the whole module
-                        else:
-                            continue
-                        binders.add(local.id)
-                        binders.add(inner.id)
-    if not locals_ and not namespaces:
+        why = _bind_import(node, unit, wanted, module, namespaces, locals_, binders)
+        if why is not None:
+            return why
+    if not locals_ and not namespaces and not dual:
         return None
     escaped = _escaped_name_in(unit.root)
     if escaped is not None:
@@ -1256,22 +1607,164 @@ def _unit_reason(
             return f"`with` in {unit.path}"
         if node.type == "identifier" and node.child_count == 0 and _text(node) in ("eval", "Function"):
             return f"`eval` or `Function` in {unit.path}"
-    every = locals_ | set(namespaces)
+    every = locals_ | set(namespaces) | set(dual)
     pattern = re.compile("(?<![\\w$])(?:" + "|".join(re.escape(n) for n in sorted(every, key=len, reverse=True)) + ")(?![\\w$])")
     source = unit.text
     matches = {len(source[: m.start()].encode("utf-8")) for m in pattern.finditer(source)}
-    explained = _explained(unit, locals_, namespaces, binders, carrying.get(_real(unit.path), set()), loaded, returns, use or _table_use(None))
+    handed_on = carrying.get(_real(unit.path), set())
+
+    def reading(locals_here: set[str], namespaces_here: dict[str, set[str]]) -> set[int]:
+        found = _explained(unit, locals_here, namespaces_here, binders, handed_on, loaded, returns, use or _table_use(None))
+        return found | _rendered(unit, pattern, set(namespaces_here) - locals_here)
+
+    # A default that may be the table or the whole module: a mention of it is
+    # explained only when it is under both readings.
+    explained = reading(locals_ | set(dual), namespaces)
+    if dual:
+        explained &= reading(locals_, {**namespaces, **dual})
     from flag_cleanup import ts_table_keys
 
     # Comments and string text: no binding is referenced from either (`eval`
     # is refused above); a lookup by a string goes through an identifier.
-    ranges = (
-        _specifier_ranges(unit) + ts_table_reads.comment_ranges(unit.root, unit.shift)
-        + ts_table_keys.string_ranges(unit.root, unit.shift)
-    )
+    # Not in a block that may be JSX read as TypeScript, nor in MDX ESM that
+    # may run on into prose: there that text may be markup.
+    if _jsx_unread(unit):
+        ranges = []
+    elif unit.doubtful:
+        ranges = _specifier_ranges(unit)
+    else:
+        ranges = (
+            _specifier_ranges(unit) + ts_table_reads.comment_ranges(unit.root, unit.shift)
+            + ts_table_keys.string_ranges(unit.root, unit.shift)
+        )
     if {m for m in matches - explained if not any(a <= m < b for a, b in ranges)}:
         return f"the table is read in {unit.path} in a way that cannot be followed"
     return None
+
+
+def _rendered(unit: _Unit, pattern: re.Pattern, names: set[str]) -> set[int]:
+    """Byte offsets of a component's markup tags naming a namespace
+    (``<Default {...props}>``, ``</Default>``): a render, which calls the
+    module itself and reads none of its members (see :func:`_explained`).
+
+    Only at a real tag position (:func:`_markup_tags`): in the markup, outside
+    every script block of the file (a sibling block shares the scope and is
+    code), outside an expression (``{…}``) and a quoted attribute. And, as a
+    rule that holds whatever the scan got wrong, the name must be followed by
+    ``>``, ``/>``, or whitespace and then an attribute name, ``{``, ``/>`` or
+    ``>``: in an expression none of these reads a member (``/`` alone could
+    open a comment, so it never counts)."""
+    if unit.whole or not names:
+        return set()
+    source = unit.text
+    regions = _code_regions(unit.path, source)
+    if regions is None:
+        return set()
+    tags = _markup_tags(source, [(tag, end) for tag, _start, end in regions])
+    found: set[int] = set()
+    for match in pattern.finditer(source):
+        if match.group(0) not in names:
+            continue
+        at = match.start()
+        opener = at - 1 if source[at - 1 : at] == "<" else at - 2 if source[at - 2 : at] == "</" else None
+        if opener is None or opener not in tags:
+            continue
+        rest = source[match.end() :]
+        if not (rest[:1].isspace() or rest.startswith((">", "/>"))):
+            continue
+        after = rest.lstrip()
+        if not (after.startswith(("/>", ">", "{")) or after[:1] in ("_", ":", "@", "#") or after[:1].isalpha()):
+            continue
+        found.add(len(source[:at].encode("utf-8")))
+    return found
+
+
+def _markup_tags(source: str, code: list[tuple[int, int]]) -> set[int]:
+    """Offsets (characters) of each ``<`` that opens a tag in a component's
+    markup: outside the code spans, comments, expressions (``{…}``, strings
+    in them skipped) and the inside of another tag (quoted attributes and
+    ``{…}`` there skipped; HTML quotes have no escapes), and the content of a
+    ``<style>``. A ``<`` in an expression is never one, and the scan stops at
+    a backtick or a ``/`` in one (a template, comment or regex may hold any
+    of these), so nothing after either is a tag."""
+    tags: set[int] = set()
+    spans = sorted(code)
+    i, n = 0, len(source)
+
+    def skip_code(i: int) -> int:
+        for begin, end in spans:
+            if begin <= i < end:
+                return end
+        return i
+
+    def skip_string(i: int, escapes: bool = True) -> int:
+        quote = source[i]
+        i += 1
+        while i < n and source[i] != quote:
+            i += 2 if escapes and source[i] == "\\" else 1
+        return i + 1
+
+    def skip_braces(i: int) -> int | None:
+        depth = 0
+        while i < n:
+            ch = source[i]
+            if ch in "`/":
+                return None  # a template, comment or regex: anything may follow
+            if ch in "'\"":
+                i = skip_string(i)
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        return None
+
+    while i < n:
+        j = skip_code(i)
+        if j != i:
+            i = j
+            continue
+        ch = source[i]
+        if source.startswith("<!--", i):
+            close = source.find("-->", i + 4)
+            if close < 0:
+                break
+            i = close + 3
+            continue
+        if ch == "{":
+            after = skip_braces(i)
+            if after is None:
+                break
+            i = after
+            continue
+        if ch == "<" and i + 1 < n and (source[i + 1].isalpha() or source[i + 1] == "/"):
+            tags.add(i)
+            style = source[i + 1 : i + 6].lower() == "style" and not (source[i + 6 : i + 7].isalnum() or source[i + 6 : i + 7] == "-")
+            i += 1
+            while i < n and source[i] != ">":
+                if skip_code(i) != i:
+                    break
+                if source[i] in "'\"":
+                    i = skip_string(i, escapes=False)
+                elif source[i] == "{":
+                    after = skip_braces(i)
+                    if after is None:
+                        return tags
+                    i = after
+                else:
+                    i += 1
+            if style:
+                # CSS is no markup: its quotes and braces mean nothing here.
+                close = source.lower().find("</style", i)
+                if close < 0:
+                    break
+                i = close
+            continue
+        i += 1
+    return tags
 
 
 class _BuiltPaths:
@@ -1572,10 +2065,28 @@ def _namespace_names(wanted: set[str], module: str | None) -> set[str]:
     """What a namespace of ``module`` (``None``: any module) carries: the
     table's names, and the whole module under ``.default`` unless the module
     is provably ESM or exports a ``default`` of its own the table is carried
-    under."""
-    if "default" in wanted or (module is not None and _esm_module(module)):
+    under. Of any module, always both: one module may carry the table as its
+    ``default`` while another, carrying it by name, is CommonJS."""
+    if module is not None and ("default" in wanted or _esm_module(module)):
         return set(wanted)
     return set(wanted) | {_DEFAULT_IS_MODULE}
+
+
+def _both_defaults(wanted: set[str], whole: set[str]) -> bool:
+    """Whether a ``default`` may be the table AND may be the whole module: a
+    binding of it must pass both readings (:func:`_dual`)."""
+    return "default" in wanted and _DEFAULT_IS_MODULE in whole
+
+
+def _dual(
+    name: str, whole: set[str], dual: dict[str, set[str]] | None, unit: "_Unit"
+) -> str | None:
+    """Bind ``name`` as a default that is the table or the whole module, or
+    say why it cannot be (no caller reads both)."""
+    if dual is None:
+        return f"a default in {unit.path} may be the table or the whole module"
+    dual[name] = whole
+    return None
 
 
 def _root_of(node: Node) -> Node:
@@ -1587,6 +2098,7 @@ def _root_of(node: Node) -> Node:
 def _load_result(
     node: Node, unit: _Unit, wanted: set[str], module: str | None, returns: dict[int, str],
     namespaces: dict[str, set[str]], loaded: dict[str, str], locals_: set[str], binders: set[int],
+    dual: dict[str, set[str]] | None = None,
 ) -> str | None:
     """Bind what a load call (``node``) of a carrying module (``module``;
     ``None``: any module) hands over, or say why that cannot be followed.
@@ -1598,6 +2110,12 @@ def _load_result(
     (``import()``, ``importActual``) is followed only through its ``await``:
     ``.then`` hands the module to a callback, and a name bound to the promise
     is no namespace."""
+    if not _synchronous(node, _require_makers(_root_of(node))):
+        carried = _CARRIED_EXPORTS.get()
+        if carried is None or "then" in carried:
+            # A promise of a module whose namespace has a `then` calls it
+            # with the namespace as `this`, awaited or not.
+            return f"the module loaded by `{_text(node)[:40]}` in {unit.path} may be a thenable: resolving the load calls its `then` with the module"
     holder = node.parent
     top = node
     function = node.child_by_field_name("function")
@@ -1626,7 +2144,7 @@ def _load_result(
     # `(await import(x)).default` of a module that may be CommonJS is the
     # module itself: read on from there.
     while (
-        _DEFAULT_IS_MODULE in whole and holder is not None and holder.type == "member_expression"
+        _DEFAULT_IS_MODULE in whole and "default" not in wanted and holder is not None and holder.type == "member_expression"
         and holder.child_by_field_name("object") == top
         and (prop := holder.child_by_field_name("property")) is not None and _text(prop) == "default"
     ):
@@ -1639,6 +2157,8 @@ def _load_result(
             prop is not None and prop.type == "property_identifier" and not _escaped(prop)
             and _text(prop) not in wanted and _text(prop) not in _OBJECT_MEMBERS and _text(prop) != "default"
         ) or (prop is not None and _text(prop) == "default" and _DEFAULT_IS_MODULE not in whole and "default" not in wanted):
+            if _called(holder) and not _foreign(prop):
+                return f"a member of the module loaded by `{_text(node)[:40]}` in {unit.path} is called on it: the call hands it the module as `this`"
             return None  # another export of whatever it loads
         return unbound
     target = holder.child_by_field_name("name") if holder is not None and holder.type == "variable_declarator" else None
@@ -1671,7 +2191,11 @@ def _load_result(
                 if name in wanted or (name == "default" and _DEFAULT_IS_MODULE in whole):
                     if value is None or value.type != "identifier" or _escaped(value):
                         return f"a destructuring of the module in {unit.path} cannot be followed"
-                    if name in wanted:
+                    if name == "default" and _both_defaults(wanted, whole):
+                        why = _dual(_text(value), whole, dual, unit)
+                        if why is not None:
+                            return why
+                    elif name in wanted:
                         locals_.add(_text(value))
                     else:
                         namespaces[_text(value)] = whole  # `{ default: d }`: the whole module
@@ -1736,24 +2260,44 @@ def _explained(
         if _replacement_spread(holder, loaded.get(name), returns):
             explained.add(start)  # `{ ...actual }` returned by the module's own mock factory
             continue
+        walked = False
         while (
             _DEFAULT_IS_MODULE in wanted and "default" not in wanted and holder.type == "member_expression"
             and holder.child_by_field_name("object") == outer
             and (prop := holder.child_by_field_name("property")) is not None and _text(prop) == "default"
         ):
             # `m.default` of a module that may be CommonJS is `m` itself.
+            walked = True
             outer = _outer(holder)
             holder = outer.parent
             if holder is None:
                 break
         if holder is None:
             continue
+        if not walked and (
+            (holder.type == "call_expression" and holder.child_by_field_name("function") == outer)
+            or (holder.type == "new_expression" and holder.child_by_field_name("constructor") == outer)
+        ):
+            # `ns()`, `new ns()`: a call of the module itself, never the
+            # table's reader here. What the callee does with the table is
+            # its own module's reads, each proven as a unit; a module that
+            # carries the table is no function (`export =` excludes the named
+            # export a table is). Never `ns.default(k)`: a method call, whose
+            # `this` is the module, which its default may read whole.
+            explained.add(start)
+            continue
         if holder.type == "member_expression" and holder.child_by_field_name("object") == outer:
             prop = holder.child_by_field_name("property")
             if prop is None or prop.type != "property_identifier":
                 continue
+            if _called(holder) and not _foreign(prop):
+                # `ns.m(…)`: the call hands `m` the module as `this`, which
+                # it may read whole, unless no carrying module has an `m`.
+                continue
             member = _text(prop)
-            if member == "default" and _DEFAULT_IS_MODULE in wanted and "default" not in wanted:
+            if member == "default" and _DEFAULT_IS_MODULE in wanted:
+                # The whole module (CommonJS) and, when the table is carried
+                # as a default too, maybe the table: either way not followed.
                 continue
             if member in _OBJECT_MEMBERS:
                 continue
@@ -1819,7 +2363,12 @@ def _literal_key(outer: Node, holder: Node, constants: dict[str, str]) -> str | 
 
 
 def _specifier_ranges(unit: _Unit) -> list[tuple[int, int]]:
+    """Byte ranges of the unit's module specifier strings: a path, not a
+    mention. None in a parse with an error, where a string may be code the
+    parse went wrong on (see ``ts_table_reads.comment_ranges``)."""
     ranges: list[tuple[int, int]] = []
+    if unit.root.has_error:
+        return ranges
     for node, _spec in _specs(unit):
         for part in ts_syntax._walk(node):
             if part.type == "string" and (part.parent == node or (part.parent is not None and part.parent.type in ("import_require_clause", "arguments"))):

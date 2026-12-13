@@ -131,7 +131,10 @@ _GO = [
 #: truthy/falsey matchers; minitest's receiverless `assert`/`refute`/`assert_not`/
 #: `assert_equal`. One string literal as a message, as in the rules.
 _RB_BARE = r"(?<![\w.:@$])"
-_RB_END = r"(?=[ \t]*(?:\)|;|#|$))"
+#: Where a paren-less assertion ends: a closing paren or brace (a one-line
+#: block), a `;`, a comment or the line (`\r` too: `$` matches before a `\n`
+#: only, and a CRLF file's line ends `\r\n`).
+_RB_END = r"(?=[ \t]*(?:\)|\}|;|#|\r|$))"
 
 
 def _rb_call(callee: str, *args: str) -> str:
@@ -139,11 +142,15 @@ def _rb_call(callee: str, *args: str) -> str:
     return rf"{_RB_BARE}{callee}(?:\s*\(\s*{inner}\s*\)|[ \t]+{inner}{_RB_END})"
 
 
-def _rb_expect(actual: str, matcher: str) -> str:
+def _rb_expect(actual: str, matcher: str, to: str = "to") -> str:
     return (
-        rf"{_RB_BARE}expect\s*\(\s*{actual}\s*\)\s*\.\s*to"
+        rf"{_RB_BARE}expect\s*\(\s*{actual}\s*\)\s*\.\s*{to}"
         rf"(?:\s*\(\s*{matcher}\s*\)|[ \t]+{matcher}{_RB_END})"
     )
+
+
+#: The negated forms: a literal can only fail the negation of itself.
+_RB_NOT = r"(?:not_to|to_not)"
 
 
 _RUBY = [
@@ -159,6 +166,9 @@ _RUBY = [
     *[_rb_call("assert_equal", pair) for pair in _either(*_UNEQUAL)],
     _rb_expect(_BOOL, r"(?:be_nil\b|(?:be|eq)(?:\s*\(\s*nil\s*\)|[ \t]+nil\b))"),
     _rb_call("assert_nil", _BOOL),
+    *[_rb_expect(lit, rf"(?:be|eq)(?:\s*\(\s*{lit}\s*\)|[ \t]+{lit}\b)", _RB_NOT) for lit in (_T, _F)],
+    _rb_expect(_T, r"be_truthy\b", _RB_NOT),
+    _rb_expect(_F, r"be_falsey\b", _RB_NOT),
     *[_rb_call("assert_equal", pair) for pair in _either((_BOOL, "nil"), ("nil", _BOOL))],
 ]
 
@@ -197,6 +207,13 @@ _PHP = [
         for pair in _either((r"(?i:true|false)", r"(?i:null)"), (r"(?i:null)", r"(?i:true|false)"))
     ],
     _PEST + r"(?i:true|false)" + _PEST_PLAIN + r"toBeNull\s*\(\s*\)",
+    # A literal can only fail the negation of itself.
+    _call(_PHP_PREFIX + "assertNotTrue", _PHP_T + _MESSAGE),
+    _call(_PHP_PREFIX + "assertNotFalse", _PHP_F + _MESSAGE),
+    *[
+        _call(_PHP_PREFIX + "(?:assertNotSame|assertNotEquals)", pair + _MESSAGE)
+        for pair in _either((_PHP_T, _PHP_T), (_PHP_F, _PHP_F))
+    ],
 ]
 
 #: XCTest, called bare, and Swift Testing's `#expect`; at most a string message.
@@ -209,6 +226,9 @@ _SWIFT = [
     *[_call(r"(?<![\w.])XCTAssertEqual", pair + _MESSAGE) for pair in _either((_BOOL, "nil"), ("nil", _BOOL))],
     _call(r"#expect", r"(?:true|false)\s*==\s*nil" + _MESSAGE),
     _call(r"#expect", r"(?:true\s*==\s*false|false\s*==\s*true)" + _MESSAGE),
+    # A literal can only fail the negation of itself.
+    *[_call(r"(?<![\w.])XCTAssertNotEqual", pair + _MESSAGE) for pair in _either((_T, _T), (_F, _F))],
+    _call(r"#expect", r"(?:true\s*!=\s*true|false\s*!=\s*false)" + _MESSAGE),
 ]
 
 #: package:test / flutter_test `expect`, called bare, at most with a `reason:`.

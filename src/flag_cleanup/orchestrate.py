@@ -79,7 +79,7 @@ from typing import Protocol
 
 import httpx
 
-from flag_cleanup import git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
+from flag_cleanup import cs_mention_sinks, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
 from flag_cleanup.constant_wrappers import (
     ConstantWrapper,
     find_constant_wrappers,
@@ -1698,6 +1698,12 @@ def piranha_transform(
     enum_findings: list[tuple[str, int, str, str]] = []
     wrapper_findings: list[tuple[str, int, str, str, str]] = []
     transform_error: TransformRefusal | None = None
+    # The Go flag stores the key proof accepts for this flag, whose setters the
+    # test-double pass then takes (:func:`flag_cleanup.go_setters.proving`).
+    proving = go_setters.proving()
+    # A C# kept mention is proven a mention of this flag's key constant: its
+    # value is one of these (:data:`flag_cleanup.cs_mention_sinks.FLAG_SPELLINGS`).
+    spellings = cs_mention_sinks.FLAG_SPELLINGS.set(frozenset({candidate.key, config.code_key(candidate.key)}))
     try:
         try:
             _refuse_ambiguous_code_key(candidate, config, known_flag_keys)
@@ -1712,12 +1718,17 @@ def piranha_transform(
                 if config.negated_accessors
                 else frozenset()
             )
-            # `flag-maps`: asked before any pass writes, whether this flag has a
-            # read of a listed map the rules will fold.
+            # `flag-maps`: asked before any pass writes, whether this flag is
+            # read through a listed map, in a position the rules fold or not.
+            # Either way the key is accounted for after the passes: a read
+            # left in a value position (`Boolean(toggles.KEY)`) still reads
+            # the flag, so it refuses it, as it does beside a folded read,
+            # instead of the run reporting that nothing matched.
             map_read = bool(config.flag_maps) and ts_flag_maps.has_read(
                 [f for _directory, lang, files in plan if lang in ("ts", "tsx", "js") for f in files],
                 config.code_key(candidate.key),
                 config.flag_maps,
+                folded_only=False,
             )
             with git_ops.guarding_writes(snapshot, ledger):
                 outcomes = _run_plan(plan, candidate, config, known_flag_keys)
@@ -1947,9 +1958,13 @@ def piranha_transform(
         # a failure is already in flight so it can chain onto it instead of
         # replacing it. `finally` cannot see that without sys.exc_info(), which
         # also picks up an unrelated except-block further up the stack.
+        go_setters.done_proving(proving)
+        cs_mention_sinks.FLAG_SPELLINGS.reset(spellings)
         _undo_transform(config, snapshot, pending=body_error)
         raise
     else:
+        go_setters.done_proving(proving)
+        cs_mention_sinks.FLAG_SPELLINGS.reset(spellings)
         _undo_transform(config, snapshot, pending=None)
 
 
@@ -2221,6 +2236,7 @@ def _refuse_unproven_accessors(candidate: Candidate, config: Config) -> None:
                                 if hasattr(profile, "key_call_forms")
                                 else None
                             ),
+                            flag_key=code_key,
                         )
                         if finding is not None:
                             refuse(path, name, finding)
@@ -2428,6 +2444,8 @@ def _run_passes(plan, candidate, config, known_flag_keys, entries, code_key, fla
             code_keys=config.code_keys(),
             flag_maps=config.flag_maps,
             negated_accessors=config.negated_accessors,
+            member_accessors=config.member_accessors,
+            ready_members=config.ready_members,
         )
         outcomes.append(
             replace(
@@ -2507,8 +2525,13 @@ def _live_csharp_doubles(
         if str(Path(path).resolve()) in planned
     ):
         return {}
+    # A stub the run kept answering the kept value, because a read of the key
+    # survives it (`mock_stubs.PINNED_STUB`), is one it decided. A Moq setup,
+    # whose mock a verification of every setup may check, is never pinned.
+    pinned = {text for o in outcomes for _, kind, text in o.test_doubles if kind == mock_stubs.PINNED_STUB}
     reasons: dict[str, str] = {}
     for path, left in lefts.items():
+        left = [line for line in left if not any(text in line for text in pinned)]
         if left:
             reasons[path] = (
                 f"still holds `{left[0]}`"

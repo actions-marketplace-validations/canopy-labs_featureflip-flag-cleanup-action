@@ -6356,6 +6356,55 @@ class KeyProfile:
                 return True
         return False
 
+    def outside_app(self, caller_path: str, declaration, test_caller: bool) -> bool:
+        """Whether ``declaration`` is outside every program the calling file is built into:
+        no project the caller's project references, directly or through
+        ``<ProjectReference>``, compiles it, its own included; for a caller in test code, no
+        project referencing the caller's does either. A program that cannot name the
+        declaration's type can neither register it nor construct it.
+
+        False whenever that is not proven: the graph untrusted (:meth:`visible`), a file
+        outside every project, a calling file that is an app of its own (``#:project``),
+        or a declaration in test code, which the test-double checks judge instead."""
+        from flag_cleanup import csharp_family
+
+        graph = csharp_family.project_graph(self.repo_dir)
+        if graph is None or self.is_test(declaration.path, self.repo_dir):
+            return False
+        caller_text = _read(caller_path)
+        if caller_text is None or csharp_family._has_directive(caller_text):
+            return False
+        projects = frozenset(graph)
+        callers = csharp_family._enclosing(str(Path(caller_path).resolve()), projects, self.repo_dir)
+        declared = frozenset(csharp_family._enclosing(str(Path(declaration.path).resolve()), projects, self.repo_dir))
+        if not callers or not declared:
+            return False
+        programs = {project: closure for project, closure in zip(graph, self._closures_of(graph))}
+        built = set(callers)
+        if test_caller:
+            built |= {project for project, closure in programs.items() if any(c in closure for c in callers)}
+        if any(programs[project] & declared for project in built):
+            return False
+        # Not provably unwired when the program may load it at run time: a project reaching
+        # the declaration references without copying (a plugin built against its host), or
+        # the program loads assemblies or types by name or path (coordinator ruling).
+        reaching = [project for project, closure in programs.items() if closure & declared]
+        if csharp_family.uncopied_reference(self.repo_dir, reaching):
+            return False
+        loaders = csharp_family.runtime_loaders(self.repo_dir)
+        return loaders is not None and not any(programs[project] & loaders for project in built)
+
+    def repository_base(self, declaration, repo_dir: str) -> bool:
+        """Whether the class declaring ``declaration`` may list a base type the repository
+        declares (a type of its own the call may be made through, which may name no member
+        of the accessor's name at all): one it lists is declared here, its bases are spread
+        over ``partial`` parts, or it is no class this can read."""
+        owner = _key_owner(declaration.node)
+        if owner is None or "partial" in xcs._modifiers(owner):
+            return True
+        names = self.base_names(declaration, repo_dir)
+        return names is None or any(self.repository_declares(name, repo_dir) for name in names)
+
     def _closures_of(self, graph: dict[Path, frozenset[Path]]) -> list[frozenset[Path]]:
         """Every project's transitive closure, itself included."""
         if self._all_closures is None:
@@ -6806,6 +6855,41 @@ class KeyProfile:
             return "hands the key to a call this cannot follow (by name, by reference, or to a constructor)"
         return f"uses the key in a `{kind}`" if kind else "uses the key where this cannot follow"
 
+    def key_call_forms(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int]) -> frozenset[str] | None:
+        """``{"expectation"}`` when every call of ``accessor`` in ``path`` handed the key is an
+        NSubstitute stub setup (:func:`_nsubstitute_stub`): it configures what a test double
+        answers and reads nothing, so no implementation of the accessor answers it, and what
+        it stubs is the stub pass's to decide. None otherwise (judged as any call is): a file
+        with any other key call, that does not parse, or in a checkout that declares an
+        extension of a stub setter's name or a declaration of ``accessor`` returning anything
+        but a boolean."""
+        from flag_cleanup import key_proof
+
+        text = _read(path)
+        if text is None or not _NSUBSTITUTE_USING.search(text) or _repository_declares_returns(self.repo_dir):
+            return None
+        declarations, unparsed = self.declarations(self.repo_dir, accessor)
+        if unparsed is not None or any(
+            (returned := self.declared_return(d)) is None or not returned[1] for d in declarations
+        ):
+            # A repository declaration returning anything but a boolean (or its task) may
+            # hand `.Returns` a value with a member of that name, which wins over the extension.
+            return None
+        root = parse(text)
+        if root.has_error:
+            return None
+        seen = False
+        for node in cross_file_keys.walk(root):
+            if node.type != "invocation_expression" or _key_callee(node.child_by_field_name("function")) != accessor:
+                continue
+            items = self.arguments(node)
+            if not any(p < len(items) and _key_spells(items[p], key, constants) for p in positions):
+                continue
+            if not _nsubstitute_stub(node):
+                return None
+            seen = True
+        return frozenset({key_proof.EXPECTATION}) if seen else None
+
     def key_calls(self, path: str, accessor: str, key: str, constants: frozenset[str], positions: frozenset[int], opaque: list | None = None):
         text = _read(path)
         if text is None:
@@ -6840,6 +6924,108 @@ _CS_STATIC_SINKS = (
 )
 #: Microsoft.Extensions.Logging's ILogger extension methods.
 _CS_LOGGER_METHODS = frozenset({"LogTrace", "LogDebug", "LogInformation", "LogWarning", "LogError", "LogCritical"})
+
+
+#: NSubstitute's stub setters, extension methods on any value: ``call.Returns(v)``.
+_NSUBSTITUTE_RETURNS = frozenset({"Returns", "ReturnsForAnyArgs"})
+_NSUBSTITUTE_USING = re.compile(r"\busing\s+(?:global::)?NSubstitute\s*;")
+def _extends_with_returns(node: Node) -> bool:
+    """Whether ``node`` declares a member named like a stub setter, that a
+    ``.Returns(…)`` on a ``bool`` may bind to, and that a member access on a
+    value of another type may bind to: a member of any kind in a C# 14
+    ``extension(…)`` block (a method, or a property holding a delegate), or an
+    extension method (its first parameter marked ``this``, with ``ref`` or ``in``
+    or not). A private helper named ``Returns(a, b)``, a field or a local function
+    is never a member of ``bool``."""
+    name = node.child_by_field_name("name")
+    if name is None or _text(name) not in _NSUBSTITUTE_RETURNS:
+        return False
+    if node.type not in ("method_declaration", "property_declaration", "event_declaration", "variable_declarator"):
+        return False
+    current = node.parent
+    while current is not None:
+        if current.type == "extension_declaration":
+            return True
+        current = current.parent
+    if node.type != "method_declaration":
+        return False
+    parameters = node.child_by_field_name("parameters") or next(
+        (c for c in node.named_children if c.type == "parameter_list"), None
+    )
+    first = next((c for c in parameters.named_children if c.type == "parameter"), None) if parameters is not None else None
+    return first is not None and any(m.type == "modifier" and _text(m) == "this" for m in first.named_children)
+
+
+def _repository_declares_returns(repo_dir: str) -> bool:
+    """Whether any ``.cs`` file of the checkout declares an extension named like one of
+    NSubstitute's stub setters (:func:`_extends_with_returns`), which a ``.Returns(…)``
+    on a ``bool`` may bind to instead of NSubstitute's. Read by syntax over every file
+    that spells a name; one that cannot be read, or does not parse and spells one,
+    counts as declaring it."""
+    memo = source_index.run_memo("wrapper_csharp.repository_declares_returns")
+    key = source_index.checkout_root(repo_dir)
+    if memo is not None and key in memo:
+        return memo[key]
+    named = re.compile(r"\b(?:" + "|".join(sorted(_NSUBSTITUTE_RETURNS)) + r")\b")
+    found = False
+    for source in source_index.files(repo_dir, (".cs",), with_ignored=True):
+        text = _read(str(source.path))
+        if text is None:
+            found = True
+            break
+        if not named.search(text):
+            continue
+        root = parse(text)
+        if root.has_error or any(_extends_with_returns(node) for node in cross_file_keys.walk(root)):
+            found = True
+            break
+    if memo is not None:
+        memo[key] = found
+    return found
+
+
+def _nsubstitute_in_scope(node: Node) -> bool:
+    """Whether a plain ``using NSubstitute;`` is in scope at ``node``: in the file's
+    compilation unit (a file-scoped namespace's usings are its siblings there) or in an
+    enclosing namespace block."""
+    def imports(holder: Node) -> bool:
+        return any(
+            c.type == "using_directive"
+            and c.child_by_field_name("name") is None
+            and not any(k.type == "static" for k in c.children)
+            and [_text(n) for n in c.named_children] in (["NSubstitute"], ["global::NSubstitute"])
+            for c in holder.named_children
+        )
+
+    current = node.parent
+    while current is not None:
+        if current.type == "compilation_unit" and imports(current):
+            return True
+        if current.type == "declaration_list" and current.parent is not None and current.parent.type == "namespace_declaration" and imports(current):
+            return True
+        current = current.parent
+    return False
+
+
+def _nsubstitute_stub(call: Node) -> bool:
+    """Whether ``call`` (``x.IsEnabled(k)``) is the receiver of NSubstitute's stub setter,
+    ``x.IsEnabled(k).Returns(v)`` / ``.ReturnsForAnyArgs(v)``, with NSubstitute imported
+    there: the call's value goes to ``Returns`` and nowhere else. The caller has made sure
+    the repository declares no method of either name."""
+    access = call.parent
+    if access is None or access.type != "member_access_expression" or access.child_by_field_name("expression") != call:
+        return False
+    name = access.child_by_field_name("name")
+    outer = access.parent
+    return (
+        name is not None
+        and name.type == "identifier"
+        and _text(name) in _NSUBSTITUTE_RETURNS
+        and outer is not None
+        and outer.type == "invocation_expression"
+        and outer.child_by_field_name("function") == access
+        and _nsubstitute_in_scope(call)
+    )
 
 
 def _key_callee(function: Node | None) -> str:

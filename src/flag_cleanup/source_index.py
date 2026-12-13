@@ -107,6 +107,12 @@ RUBY_SUFFIXES = frozenset(
 #: ``bin/``, and also every ``Makefile`` and ``LICENSE``. Listed only for a
 #: caller that asks, as above, which judges each by its name or first line.
 NO_SUFFIX = frozenset({""})
+#: VB and F# project files: a program a C# project is built into when one
+#: references it. Listed only for a caller that asks, as above.
+PROJECT_SUFFIXES = frozenset({".vbproj", ".fsproj"})
+#: .NET resource files, whose build generates a type named after the file.
+#: Listed only for a caller that asks, as above.
+RESOURCE_SUFFIXES = frozenset({".resx"})
 
 
 @contextmanager
@@ -232,8 +238,8 @@ def files(
 
     ``suffixes`` narrows it by last suffix; ``None`` keeps every one in
     :func:`all_suffixes`. :data:`COMPONENT_SUFFIXES` are listed only when
-    asked for, :data:`PAGE_SUFFIXES`, :data:`RUBY_SUFFIXES` and
-    :data:`NO_SUFFIX` likewise, and asking for any other raises
+    asked for, :data:`PAGE_SUFFIXES`, :data:`RUBY_SUFFIXES`, :data:`NO_SUFFIX` and
+    :data:`PROJECT_SUFFIXES` and :data:`RESOURCE_SUFFIXES` likewise, and asking for any other raises
     ``ValueError``, since the listing cannot hold it. Ignored files are left
     out unless ``with_ignored`` -- see the module docstring for which callers
     need them.
@@ -257,7 +263,7 @@ def files(
 
 def _listed_suffixes() -> frozenset[str]:
     """Every suffix the listing holds, the ones listed only on request included."""
-    return all_suffixes() | COMPONENT_SUFFIXES | PAGE_SUFFIXES | RUBY_SUFFIXES | NO_SUFFIX
+    return all_suffixes() | COMPONENT_SUFFIXES | PAGE_SUFFIXES | RUBY_SUFFIXES | NO_SUFFIX | PROJECT_SUFFIXES | RESOURCE_SUFFIXES
 
 
 def run_listing(repo_dir: str) -> tuple[SourceFile, ...] | None:

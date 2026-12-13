@@ -717,6 +717,108 @@ def _package(reader: Path, name: str, stop: Path) -> tuple[Path, dict] | None:
     return directory, checkout.manifests[directory]
 
 
+def extended_package(config: Path, name: str, stop: Path) -> tuple[Path, dict] | None:
+    """The workspace package of the checkout rooted at ``stop`` that a
+    ``tsconfig``'s ``extends`` of package ``name`` reads, with its manifest,
+    when the package manager surely links it there; None when that is not
+    certain.
+
+    The compiler looks an ``extends`` package up in the ``node_modules``
+    directories above ``config`` and nowhere else (no ``paths``, no bundler
+    alias), and reads the file through any link to its real path. So what
+    has to hold is what :func:`_package` asks of an install, with ``config``
+    as the reader: ONE package of the name, a member of the workspace
+    ``config`` is in, declared from ``config``'s directory up to that root
+    only as the workspace copy, not overridden, and every
+    ``node_modules/<name>`` above ``config`` a link to it (none at all is the
+    usual checkout). Of the files naming the name, only those that decide
+    what is installed under it count (:func:`_mentioned` ``installs_only``):
+    a ``tsconfig`` naming it in its own ``extends`` is the reader itself. A
+    config inside the package itself (a self-reference) is left unknown."""
+    try:
+        reader = config.resolve()
+        checkout = _checkout(stop)
+        found = _named(checkout, name)
+        if len(found) != 1 or found[0] in checkout.roots or name in checkout.aliases:
+            return None  # (an alias: another package is installed under the name somewhere)
+        directory = found[0]
+        manifest = checkout.manifests.get(directory)
+        if not isinstance(manifest, dict) or reader.is_relative_to(directory.resolve()):
+            return None
+        root = None
+        current = reader.parent
+        while True:
+            if current in checkout.roots:
+                root = current
+                break
+            if current == stop or current.parent == current:
+                break
+            current = current.parent
+        if root is None or checkout.roots[root] is None or not _member(directory, root, checkout.roots[root]):
+            return None
+        if (
+            not _declared_here(reader, name, directory, root, checkout)
+            or _overridden(name, checkout)
+            or _mentioned(name, checkout, installs_only=True)
+            or _injected(reader, name, root, checkout)
+            or not _linked(reader, name, directory, stop)
+        ):
+            return None
+        return directory, manifest
+    except (OSError, RuntimeError):
+        return None
+
+
+#: The setting that makes pnpm install workspace packages as copies, as an
+#: npm config file spells it.
+_INJECT_SETTING = re.compile(r"(?im)^[ \t]*inject-workspace-packages[ \t]*=(?![ \t]*false[ \t]*$)")
+
+
+def _injected(reader: Path, name: str, root: Path, checkout: _Checkout) -> bool:
+    """Whether the package manager may install a COPY of workspace package
+    ``name`` for ``reader`` rather than a link to it: a ``file:`` range from
+    ``reader``'s directory up to ``root`` (a directory copied in), pnpm's
+    ``dependenciesMeta.<name>.injected`` in any manifest, or
+    ``injectWorkspacePackages`` set in a ``pnpm-workspace.yaml`` or
+    ``inject-workspace-packages`` in an npm config file. Unreadable counts.
+    A config file is only matched against that one setting."""
+    import yaml
+
+    current = reader.parent
+    while True:
+        manifest = checkout.manifests.get(current)
+        if isinstance(manifest, dict):
+            for field_name in _DEPENDENCY_FIELDS:
+                wanted = manifest.get(field_name)
+                if isinstance(wanted, dict) and str(wanted.get(name, "")).startswith("file:"):
+                    return True
+        if current == root or current.parent == current:
+            break
+        current = current.parent
+    for manifest in checkout.manifests.values():
+        if not isinstance(manifest, dict) or "dependenciesMeta" not in manifest:
+            continue
+        meta = manifest["dependenciesMeta"]
+        if not isinstance(meta, dict):
+            return True
+        entry = meta.get(name)
+        if entry is not None and (not isinstance(entry, dict) or entry.get("injected", False) is not False):
+            return True
+    for text in checkout.pnpm:
+        try:
+            settings = yaml.safe_load(text) if text else None
+        except yaml.YAMLError:
+            return True
+        if isinstance(settings, dict) and settings.get("injectWorkspacePackages", False) is not False:
+            return True
+    for path in checkout.files:
+        if path.name == "." + "npmrc":
+            text = _read(path)
+            if text is None or _INJECT_SETTING.search(text):
+                return True
+    return False
+
+
 def _member(directory: Path, root: Path, globs) -> bool:
     if directory == root or not directory.is_relative_to(root):
         return False
@@ -751,14 +853,19 @@ def _declared_here(reader: Path, name: str, directory: Path, root: Path, checkou
 
 
 def _workspace_range(value: object, manifest_dir: Path, directory: Path) -> bool:
-    """Whether a dependency's range can only be the workspace copy."""
+    """Whether a dependency's range can only be the workspace copy: any
+    ``workspace:`` range of the name (bare ``workspace:``, ``*``, ``^``,
+    ``~``, a version or range), or a ``workspace:``/``file:``/``link:``/
+    ``portal:`` path to it. Not ``workspace:other@*``, another package."""
     if not isinstance(value, str):
         return False
     if value.startswith("workspace:"):
         rest = value[len("workspace:") :]
-        if re.fullmatch(r"[*^~]|[\^~]?\d[\w.+-]*", rest):
-            return True
-        return rest.startswith((".", "/")) and _same(manifest_dir / rest, directory)
+        if rest.startswith("@") or re.match(r"[^@\s]+@", rest):
+            return False  # `workspace:@acme/other@*`: another package
+        if rest.startswith((".", "/")) or "/" in rest:
+            return _same(manifest_dir / rest, directory)
+        return True
     for protocol in ("file:", "link:", "portal:"):
         if value.startswith(protocol):
             return _same(manifest_dir / value[len(protocol) :], directory)
@@ -798,11 +905,18 @@ def _overridden(name: str, checkout: _Checkout) -> bool:
     return False  # `pnpm-workspace.yaml` settings are read by `_pnpm_redirects`
 
 
-def _mentioned(name: str, checkout: _Checkout) -> str:
+def _mentioned(name: str, checkout: _Checkout, installs_only: bool = False) -> str:
     """The first file of the checkout where a module resolver could read
-    ``name`` as resolution config (see the module docstring), or ``""``."""
-    if name in checkout.mentioned:
-        return checkout.mentioned[name]
+    ``name`` as resolution config (see the module docstring), or ``""``.
+
+    ``installs_only``: only what decides which copy the package manager
+    installs under the name (a ``package.json``'s resolution keys, a
+    ``pnpm-workspace.yaml``'s settings, ``.yarnrc.yml``), for a reader that
+    looks the name up in ``node_modules`` and nowhere else
+    (:func:`extended_package`)."""
+    memo_key = f"\0installs\0{name}" if installs_only else name
+    if memo_key in checkout.mentioned:
+        return checkout.mentioned[memo_key]
     # The name, or a regex spelling of it with its `/` escaped once or, inside
     # a string handed to `new RegExp`, twice (`@acme\\/flags`).
     slash = r"(?:/|\\{1,2}/)"
@@ -833,6 +947,8 @@ def _mentioned(name: str, checkout: _Checkout) -> str:
         kind = _resolver_kind(path)
         if kind is None or not path.is_file():
             continue  # no resolver reads it; or a dangling link, which holds nothing
+        if installs_only and kind not in ("manifest", "pnpm") and path.name.lower() != ".yarnrc.yml":
+            continue  # a bundler's, a runner's or a compiler's own mapping: not an install
         try:
             data = path.read_bytes()
         except OSError:
@@ -870,7 +986,7 @@ def _mentioned(name: str, checkout: _Checkout) -> str:
         if blocked:
             found = str(path)
             break
-    checkout.mentioned[name] = found
+    checkout.mentioned[memo_key] = found
     return found
 
 

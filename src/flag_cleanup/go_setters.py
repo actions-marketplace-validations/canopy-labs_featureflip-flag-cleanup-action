@@ -35,7 +35,7 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import Iterable, Iterator
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -45,6 +45,53 @@ from flag_cleanup import go_module, go_scope, source_index
 
 _DECLARED: ContextVar[frozenset[str]] = ContextVar("go_test_setters", default=frozenset())
 _SUSPENDED: ContextVar[bool] = ContextVar("go_test_setters_suspended", default=False)
+#: The in-memory flag stores the key proof accepted for the flag being removed
+#: (:mod:`flag_cleanup.go_stores`): ``(package directory, clause, type)`` -> each setter
+#: method's name -> ``(key index, value index, parameter count)`` for a setter, None for
+#: any other method of the type.
+_STORES: ContextVar[dict | None] = ContextVar("go_test_setters_stores", default=None)
+
+
+def proving() -> Token:
+    """Start collecting the stores accepted for one flag (:func:`register_store`)."""
+    return _STORES.set({})
+
+
+def done_proving(token: Token) -> None:
+    _STORES.reset(token)
+
+
+def register_store(directory: Path, clause: str, owner: str, methods: dict[str, tuple[int, int, int] | None]) -> None:
+    """Record an in-memory store the key proof accepted, with its setter methods: a call
+    of one on a value statically typed as the store is a test setter of the flag."""
+    found = _STORES.get()
+    if found is not None:
+        found[(str(directory.resolve()), clause, owner)] = dict(methods)
+
+
+def stores() -> list[tuple[str, str, str]]:
+    """``(package directory, clause, type)`` of every store registered for the flag."""
+    return list((_STORES.get() or {}).keys())
+
+
+def store_methods() -> frozenset[str]:
+    """The names of every registered store's setter methods."""
+    found = _STORES.get() or {}
+    return frozenset(name for methods in found.values() for name, shape in methods.items() if shape is not None)
+
+
+def store_members() -> frozenset[str]:
+    """The names of every method of a registered store (suspension aside: a call of one
+    naming the key, other than a read through an accessor, is a pin this pass must take
+    or refuse at)."""
+    found = _STORES.get() or {}
+    return frozenset(name for methods in found.values() for name in methods)
+
+
+def _store_setter(owner, method: str) -> tuple[int, int, int] | None:
+    found = _STORES.get() or {}
+    methods = found.get((str(owner.directory.resolve()), owner.clause, owner.name))
+    return None if methods is None else methods.get(method)
 
 
 @contextlib.contextmanager
@@ -106,7 +153,7 @@ def suspended() -> Iterator[None]:
 
 
 def declared() -> frozenset[str]:
-    return frozenset() if _SUSPENDED.get() else _DECLARED.get()
+    return frozenset() if _SUSPENDED.get() else _DECLARED.get() | store_methods()
 
 
 def call_pattern(names: Iterable[str]) -> re.Pattern[str]:
@@ -354,6 +401,11 @@ def sites(
             if found_site is not None:
                 found.append(found_site)
                 continue
+        if function.type == "selector_expression" and _store_names(names):
+            store_site = _store_site(node, function, arguments.named_children, spellings, file, repo_dir)
+            if store_site is not None:
+                found.append(store_site)
+                continue
         if function.type == "identifier":
             callee, qualifier = _text(function), None
         elif function.type == "selector_expression":
@@ -389,6 +441,72 @@ def sites(
         if not _plain_argument(args[keys[0]]) and args[keys[0]].type != "selector_expression":
             continue
         found.append(Site(node, args[keys[0]], args[values[0]].type == "true"))
+    return found
+
+
+def _store_names(names: frozenset[str]) -> frozenset[str]:
+    return names & store_methods()
+
+
+def _store_site(statement: Node, function: Node, args: list[Node], spellings: frozenset[str], file, repo_dir: str) -> Site | None:
+    """``x.SetFlag(<key>, <plain>, <true|false>)`` with ``x`` statically typed as a store the
+    key proof accepted (:func:`register_store`) and ``SetFlag`` one of its setter methods:
+    the key and the literal at the method's own positions, every other argument plain."""
+    from flag_cleanup import go_stores, go_testify
+
+    operand, field = function.child_by_field_name("operand"), function.child_by_field_name("field")
+    if operand is None or field is None or _text(field) not in store_methods():
+        return None
+    profile = go_testify._profile(repo_dir)
+    try:
+        owner = go_stores.receiver_type(profile, operand, file)
+    except RecursionError:
+        return None
+    if owner is None:
+        return None
+    shape = _store_setter(owner, _text(field))
+    if shape is None:
+        return None
+    key_at, value_at, count = shape
+    if len(args) != count or any(a.type in ("variadic_argument", "comment") for a in args):
+        return None
+    if _compact(args[key_at]) not in spellings or args[value_at].type not in ("true", "false"):
+        return None
+    if any(not _plain_argument(a) for i, a in enumerate(args) if i not in (key_at, value_at)):
+        return None
+    return Site(statement, args[key_at], args[value_at].type == "true")
+
+
+def left_store_pins(
+    source: str, flag_key: str, key_texts: frozenset[str], accessors: Iterable[str] = ()
+) -> list[str]:
+    """Each call of a method of a registered store in ``source`` (a setter, or any other
+    but the run's accessors: the store's own loader, a payload setter) whose arguments spell
+    the key (a string of it, a constant of the file holding it, or a text the resolution
+    proved names it), on any receiver: what the test-double pass could not decide."""
+    from flag_cleanup import rule_synthesis
+
+    names = store_members() - {rule_synthesis.plain_name(a) for a in accessors}
+    if not names or not call_pattern(names).search(source):
+        return []
+    from flag_cleanup import key_const, syntax
+
+    root = syntax._parse(source, "go")
+    consts = [k.name for k in key_const.key_consts(root, source.encode("utf-8"), "go", flag_key)]
+    spellings = {f'"{flag_key}"', f"`{flag_key}`", *consts, *("".join(t.split()) for t in key_texts)}
+    found: list[str] = []
+    for node in _descendants(root):
+        if node.type != "call_expression":
+            continue
+        function = node.child_by_field_name("function")
+        arguments = node.child_by_field_name("arguments")
+        if function is None or arguments is None or function.type != "selector_expression":
+            continue
+        field = function.child_by_field_name("field")
+        if field is None or _text(field) not in names:
+            continue
+        if any(_compact(inner) in spellings for a in arguments.named_children for inner in _descendants(a)):
+            found.append(" ".join(_text(node).split())[:120])
     return found
 
 

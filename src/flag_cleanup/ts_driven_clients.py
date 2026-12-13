@@ -1026,8 +1026,9 @@ def every_alias(repo_dir: str) -> list[_Alias] | None:
 _SCRIPTS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 
 
-#: ``import.meta`` members that load nothing.
-_INERT_META = frozenset({"url", "dirname", "filename", "env", "hot"})
+#: ``import.meta`` members that load nothing (``resolve`` answers a URL, as
+#: ``require.resolve`` answers a path).
+_INERT_META = frozenset({"url", "dirname", "filename", "env", "hot", "resolve"})
 #: Names of loaders other than a direct ``require``/``import()``
 #: (``__non_webpack_require__``: webpack's escape to Node's own ``require``).
 _LOADER_NAMES = frozenset({"require", "createRequire", "createJiti", "jiti", "_load", "__non_webpack_require__"})
@@ -1142,15 +1143,161 @@ def _known_loads(
                         continue
                     found.append(spec)
                     continue
+                if _require_spelled_only(node, root):
+                    continue
+            elif name == "require" and kind == "property_identifier" and _require_property_spelled_only(node):
+                continue
             unknown = _doubted(doubts, node)
             continue
         elif kind == "member_expression":
-            obj = node.child_by_field_name("object")
+            obj = _stripped(node.child_by_field_name("object"))
             prop = node.child_by_field_name("property")
-            if obj is not None and obj.type == "meta_property" and (prop is None or _text(prop) not in _INERT_META):
-                unknown = _doubted(doubts, node)
+            if _import_meta(obj) and (prop is None or _text(prop) not in _INERT_META):
+                unknown = _doubted(doubts, node)  # `import.meta.glob`, `(import.meta as any).glob`
                 continue
     return found, unknown
+
+
+def _import_meta(node: Node | None) -> bool:
+    """Whether ``node`` is ``import.meta`` (``new.target`` is the other meta
+    property, and its members load nothing)."""
+    return node is not None and node.type == "meta_property" and any(c.type == "import" for c in node.children)
+
+
+#: Members of a loader that load, hand it on or reach a module's registry:
+#: ``require.cache``/``main``/``extensions``, ``Function.prototype``'s
+#: ``call``/``apply``/``bind`` and ``constructor`` (``Function`` itself).
+_LOADER_MEMBERS = frozenset({"call", "apply", "bind", "cache", "main", "extensions", "constructor", "require", "_load"})
+#: Declarations whose ``name`` is a property name: no value is read there.
+_NAMED_MEMBERS = frozenset(
+    {
+        "property_signature", "method_signature", "abstract_method_signature", "public_field_definition",
+        "method_definition", "field_definition",
+    }
+)
+
+
+def _require_spelled_only(node: Node, root: Node) -> bool:
+    """Whether an identifier ``require`` (not called, not ``.resolve``d)
+    reads no loader: in a type (``(exports, require: NodeRequire) => void``),
+    under ``typeof``, as ``require.main`` compared (``require.main ===
+    module``), or a parameter of a class or object method with every use of
+    it (``setApproval(require = true)``): a loader reaches that parameter
+    only through a caller handing one on, which is a doubt where it is
+    written. A callback's parameter (``define(["require"], function
+    (require) {…})``) is the loader its caller passes, and stays a doubt."""
+    from flag_cleanup import ts_table_reads
+
+    if ts_table_reads.type_only(node) or cross_file_ts._in_type(node):
+        return True
+    parent = node.parent
+    if parent is not None and parent.type == "unary_expression":
+        operator = parent.child_by_field_name("operator")
+        if operator is not None and _text(operator) == "typeof":
+            return True
+    if parent is not None and parent.type == "member_expression" and parent.child_by_field_name("object") == node:
+        prop = parent.child_by_field_name("property")
+        compared = _outermost(parent).parent
+        if (
+            prop is not None and _text(prop) == "main" and compared is not None and compared.type == "binary_expression"
+            and _text(compared.child_by_field_name("operator") or compared) in ("===", "!==", "==", "!=")
+        ):
+            return True  # `require.main === module`: is this file the entry point
+    binding = _binding_in_scope(node, ts_scope.bindings(root, "require"))
+    holder = binding.parent if binding is not None else None
+    if holder is None or holder.type not in ("required_parameter", "optional_parameter") or holder.child_by_field_name("pattern") != binding:
+        return False
+    function = holder.parent.parent if holder.parent is not None and holder.parent.type == "formal_parameters" else None
+    return function is not None and function.type == "method_definition"
+
+
+def _require_property_spelled_only(node: Node) -> bool:
+    """Whether a property named ``require`` reads no loader: a property's
+    or a method's name in a declaration, a type or an object literal's key
+    (``{ require: ["a"] }``), or a member ``x.require`` whose value is
+    neither called nor handed on (:func:`_member_value_inert`:
+    ``p.require?.length``, ``p.require?.includes(k)``), or a call of a method
+    of the class's or object's own (``this.require(id)`` beside ``private
+    require(id)``). Called, written (``Module.prototype.require = …``), read
+    for a loader's own members (``.cache``, ``.call``) or handed on, it may
+    be ``module.require`` and stays a doubt."""
+    from flag_cleanup import ts_table_reads
+
+    parent = node.parent
+    if parent is None:
+        return False
+    if ts_table_reads.type_only(node) or cross_file_ts._in_type(node):
+        return True
+    if parent.type in _NAMED_MEMBERS and parent.child_by_field_name("name") == node:
+        return True
+    if parent.type == "pair" and parent.child_by_field_name("key") == node:
+        return True  # its value is judged on its own
+    if parent.type != "member_expression" or parent.child_by_field_name("property") != node:
+        return False
+    return _member_value_inert(parent) or _own_method_call(parent, _text(node))
+
+
+def _member_value_inert(member: Node) -> bool:
+    """Whether the value of ``member`` is only looked at: the object of a
+    named member access other than a loader's own (:data:`_LOADER_MEMBERS`),
+    the operand of ``typeof``/``void``/``!`` or of a comparison, or a
+    condition, or the left of ``??``/``||`` with an array or object literal
+    default whose result is itself only looked at. Anything else (a call, a
+    write, a computed member, an argument, a binding) may run or hand on
+    what it holds."""
+    outer = _outermost(member)
+    parent = outer.parent
+    if parent is None:
+        return False
+    if parent.type == "member_expression" and parent.child_by_field_name("object") == outer:
+        prop = parent.child_by_field_name("property")
+        return prop is not None and prop.type == "property_identifier" and _text(prop) not in _LOADER_MEMBERS
+    if parent.type == "unary_expression":
+        operator = parent.child_by_field_name("operator")
+        return operator is not None and _text(operator) in ("typeof", "void", "!")
+    if parent.type == "binary_expression":
+        operator = parent.child_by_field_name("operator")
+        if operator is not None and _text(operator) in ("??", "||") and parent.child_by_field_name("left") == outer:
+            # `(p.require ?? []).every(…)`: a list with a list default, read
+            # by a named member like the value itself
+            fallback = _stripped(parent.child_by_field_name("right"))
+            return fallback is not None and fallback.type in ("array", "object") and _member_value_inert(parent)
+        return operator is not None and _text(operator) in _COMPARISONS
+    if parent.type in ("if_statement", "while_statement", "do_statement", "ternary_expression"):
+        return parent.child_by_field_name("condition") == outer
+    return False
+
+
+#: What gives ``this`` a value of its own.
+_THIS_BINDERS = frozenset(
+    {
+        "method_definition", "function_declaration", "function_expression", "function", "generator_function",
+        "generator_function_declaration", "class_body", "class_static_block", "program",
+    }
+)
+
+
+def _own_method_call(member: Node, name: str) -> bool:
+    """Whether ``member`` is ``this.<name>(…)`` called directly inside a
+    method of a class (or object literal) that declares ``<name>`` itself:
+    the call reaches that declaration, not ``module.require``."""
+    obj = _stripped(member.child_by_field_name("object"))
+    call = _outermost(member).parent
+    if obj is None or obj.type != "this" or call is None or call.type != "call_expression":
+        return False
+    if call.child_by_field_name("function") != _outermost(member):
+        return False
+    scope = member.parent
+    while scope is not None and scope.type not in _THIS_BINDERS:
+        scope = scope.parent  # an arrow function keeps the method's `this`
+    if scope is None or scope.type != "method_definition" or scope.parent is None:
+        return False
+    owner = scope.parent
+    for declared in owner.named_children:
+        key = declared.child_by_field_name("key" if declared.type == "pair" else "name")
+        if declared.type in (*_NAMED_MEMBERS, "pair") and key is not None and key.type == "property_identifier" and _text(key) == name:
+            return True
+    return False
 
 
 def _doubted(doubts: list[Node] | None, node: Node) -> bool:
@@ -1367,7 +1514,7 @@ def _names_this_file(node: Node, root: Node, depth: int = 0) -> bool:
     if node.type == "member_expression":
         obj, prop = _stripped(node.child_by_field_name("object")), node.child_by_field_name("property")
         return (
-            obj is not None and obj.type == "meta_property" and prop is not None and _text(prop) == "url"
+            _import_meta(obj) and prop is not None and _text(prop) == "url"
             and _meta_untouched(root)
         )
     if node.type != "identifier":
@@ -1537,7 +1684,7 @@ def _folded(node: Node | None, root: Node, path: str | None, depth: int = 0) -> 
         return _folded(declarator.child_by_field_name("value"), root, path, depth + 1)
     if kind == "member_expression":
         obj, prop = node.child_by_field_name("object"), node.child_by_field_name("property")
-        if obj is not None and obj.type == "meta_property" and prop is not None and _text(prop) == "dirname":
+        if _import_meta(_stripped(obj)) and prop is not None and _text(prop) == "dirname":
             return os.path.dirname(os.path.abspath(path)) if path else None
         return None
     if kind != "call_expression":
@@ -1734,7 +1881,9 @@ def _is_global(node: Node, root: Node, scopes: dict[str, list[Node]]) -> bool:
     if node is None:
         return False
     if node.type == "identifier":
-        return _text(node) in _GLOBAL_ROOTS and not _bound_around(root, node, scopes)
+        if _text(node) in _GLOBAL_ROOTS and not _bound_around(root, node, scopes):
+            return True
+        return _global_copy(node, root, scopes) is not None
     if node.type in ("member_expression", "subscript_expression"):
         name = _member_name(node)[1]
         obj = node.child_by_field_name("object")
@@ -1782,6 +1931,240 @@ def _called(member: Node) -> bool:
         return False
 
 
+def _copy_declarator(declarator: Node, root: Node) -> bool:
+    """Whether ``declarator`` binds one name by a ``const`` that is not
+    exported, and nothing assigns that name anywhere in the file, so each
+    identifier whose declaration in scope (:func:`_binding_in_scope`) it is
+    reads this value."""
+    declaration = declarator.parent
+    target = declarator.child_by_field_name("name")
+    if (
+        target is None or target.type != "identifier" or declaration is None or declaration.type != "lexical_declaration"
+        or not any(c.type == "const" for c in declaration.children)
+        or (declaration.parent is not None and declaration.parent.type == "export_statement")
+    ):
+        return False
+    return not any(
+        b.parent is not None and b.parent.type in ("assignment_expression", "augmented_assignment_expression")
+        for b in ts_scope.bindings(root, _text(target))
+    )
+
+
+def _copy_uses(target: Node, root: Node) -> list[Node]:
+    """Every use of the name ``target`` declares (:func:`_copy_declarator`):
+    each identifier whose declaration in scope it is, and each shorthand
+    property spelling the name (``{ g }``, read as a use wherever it is),
+    types aside."""
+    from flag_cleanup import ts_table_reads
+
+    name = _text(target)
+    bound = ts_scope.bindings(root, name)
+    uses: list[Node] = []
+    for n in cross_file_keys.walk(root):
+        if n.type not in ("identifier", "shorthand_property_identifier") or n.id == target.id or _text(n) != name:
+            continue
+        if n.type == "shorthand_property_identifier":
+            uses.append(n)
+        elif not (ts_table_reads.type_only(n) or wt._in_type(n)):
+            binding = _binding_in_scope(n, bound)
+            if binding.id == target.id if binding is not None else _holds(_declaration_scope(target), n):
+                uses.append(n)  # two declarations in one scope: may be this one
+    return uses
+
+
+def _declaration_scope(binding: Node) -> Node | None:
+    scope = binding.parent
+    while scope is not None and scope.type not in _BINDING_SCOPES:
+        scope = scope.parent
+    return scope
+
+
+def _holds(scope: Node | None, node: Node) -> bool:
+    return scope is not None and scope.start_byte <= node.start_byte and node.end_byte <= scope.end_byte
+
+
+def _global_copy(node: Node, root: Node, scopes: dict[str, list[Node]]) -> Node | None:
+    """The declarator when ``node`` reads a copy of the global object: a
+    ``const`` (:func:`_copy_declarator`), the declaration in scope at
+    ``node``, whose value is the global object (``const holder = globalThis
+    as { X?: unknown }``, or another copy). Each use is then judged as the
+    global object is, by the walk."""
+    if "\0copies" not in scopes:
+        # One pass, by name: a `const` whose value is a global object's name,
+        # a member chain from one, or another such name. Every member's
+        # object is asked, so the rest is never looked up.
+        found: dict[str, list[Node]] = {}
+        for d in cross_file_keys.walk(root):
+            target = d.child_by_field_name("name") if d.type == "variable_declarator" else None
+            value = _stripped(d.child_by_field_name("value")) if target is not None else None
+            if target is not None and target.type == "identifier" and value is not None:
+                start = _member_root(value)
+                if start is not None and start.type == "identifier":
+                    found.setdefault(_text(start), []).append(d)
+        names = set(_GLOBAL_ROOTS)
+        pending = list(names)
+        while pending:
+            for d in found.get(pending.pop(), ()):
+                name = _text(d.child_by_field_name("name") or d)
+                if name not in names:
+                    names.add(name)
+                    pending.append(name)
+        scopes["\0copies"] = [d for ds in found.values() for d in ds if _text(d.child_by_field_name("name") or d) in names]
+    name = _text(node)
+    candidates = [d for d in scopes["\0copies"] if _text(d.child_by_field_name("name") or d) == name]
+    if not candidates:
+        return None
+    key = "\0bound:" + name
+    if key not in scopes:
+        scopes[key] = ts_scope.bindings(root, name)
+    if any(d.child_by_field_name("name") == node for d in candidates):
+        return None  # the declaration itself
+    binding = _binding_in_scope(node, scopes[key])
+    if binding is not None:
+        declarators = [d for d in candidates if d.child_by_field_name("name") == binding]
+    else:  # two declarations share the scope at `node`: any copy among them may be the one
+        declarators = [d for d in candidates if _holds(_declaration_scope(d.child_by_field_name("name") or d), node)]
+    for declarator in declarators:
+        memo = f"\0copy:{declarator.id}"
+        if memo not in scopes:
+            scopes[memo] = []  # a copy of itself is none
+            if _is_global(declarator.child_by_field_name("value") or declarator, root, scopes) and _copy_declarator(declarator, root):
+                scopes[memo] = [declarator]
+        if scopes[memo]:
+            return declarator
+    return None
+
+
+#: Names a destructuring of the global object may not take: a loader, the
+#: global object again, or a way to a window.
+_UNTAKEN = _GLOBAL_LOADERS | _GLOBAL_ROOTS | frozenset({"defaultView", "contentWindow", "opener", "content"})
+
+
+def _named_destructuring(pattern: Node) -> bool:
+    """Whether ``const {…} = globalThis`` takes only named members into plain
+    names (``{ setTimeout: later, clearTimeout }``): each is a member read the
+    walk judges by its name. A computed key, a rest, a nested pattern or a
+    loader's or the global object's name (:data:`_UNTAKEN`) is a copy."""
+    for entry in pattern.named_children:
+        if entry.type == "comment":
+            continue
+        if entry.type == "shorthand_property_identifier_pattern":
+            key, value = entry, entry
+        elif entry.type == "object_assignment_pattern":
+            key = value = entry.child_by_field_name("left")
+        elif entry.type == "pair_pattern":
+            key, value = entry.child_by_field_name("key"), entry.child_by_field_name("value")
+            if value is not None and value.type == "assignment_pattern":
+                value = value.child_by_field_name("left")
+        else:
+            return False
+        if key is None or key.type not in ("property_identifier", "shorthand_property_identifier_pattern"):
+            return False
+        if value is None or value.type not in ("identifier", "shorthand_property_identifier_pattern"):
+            return False
+        if _text(key) in _UNTAKEN:
+            return False
+    return True
+
+
+#: Calls that read or write one member of their target by a key, and whose
+#: result is not the target: a boolean, the member (``get``) or its
+#: descriptor (``getOwnPropertyDescriptor``).
+_KEYED_ACCESS = frozenset(
+    {("Reflect", m) for m in ("get", "set", "has", "deleteProperty", "defineProperty", "getOwnPropertyDescriptor")}
+    | {("Object", "getOwnPropertyDescriptor")}
+)
+#: Modules exporting a ``spyOn`` that replaces one member of its target.
+_SPY_MODULES = frozenset({"@storybook/test", "storybook/test", "@vitest/spy", "tinyspy", "jest-mock"})
+
+
+def _taken_without_handing_on(
+    outer: Node, arguments: Node, root: Node, scopes: dict[str, list[Node]], path: str | None
+) -> bool | None:
+    """For the global object passed as an argument: ``False`` when the call
+    only reads or writes one of its members or binds it as ``this`` to its
+    own method, ``True`` when it reads a loader (``Reflect.get(globalThis,
+    "vi")``) or calls a computed member (``Reflect.get(globalThis, k)(…)``),
+    ``None`` when this does not know the call."""
+    named = [c for c in arguments.named_children if c.type != "comment"]
+    call = arguments.parent
+    if not named or named[0] != outer or call is None or call.type != "call_expression":
+        return None
+    function = _stripped(call.child_by_field_name("function"))
+    if function is None:
+        return None
+    if function.type == "identifier" and _text(function) == "spyOn":
+        return False if _imported_from(function, root, _SPY_MODULES) else None  # `spyOn(window, "open")`
+    if function.type != "member_expression":
+        return None
+    receiver = _stripped(function.child_by_field_name("object"))
+    method = function.child_by_field_name("property")
+    if receiver is None or method is None:
+        return None
+    if receiver.type == "identifier" and (_text(receiver), _text(method)) in _KEYED_ACCESS:
+        if _bound_around(root, receiver, scopes):
+            return None
+        key = _folded(named[1], root, path) if len(named) > 1 else None
+        if key is not None:
+            return key in _UNTAKEN  # `Reflect.get(globalThis, "vi")` is `globalThis.vi`
+        # `globalThis[k]`: a doubt only when called (`.value(…)` for a descriptor)
+        return _text(method) in ("get", "getOwnPropertyDescriptor") and _called(call)
+    if _text(method) in ("bind", "call", "apply") and receiver.type == "member_expression":
+        own = receiver.child_by_field_name("property")
+        if (
+            own is not None and own.type == "property_identifier" and _text(own) not in _UNTAKEN
+            and _is_global(receiver.child_by_field_name("object") or receiver, root, scopes)
+        ):
+            return False  # `globalThis.fetch.bind(globalThis)`: its own method's `this`
+    if _text(method) in ("bind", "call", "apply") and receiver.type == "identifier" and _text(receiver) not in _UNTAKEN:
+        if not _bound_around(root, receiver, scopes):
+            return False  # `fetch.bind(globalThis)`: a global function is the global object's own method
+        if _copied_global_method(receiver, root, scopes):
+            return False  # `const originalFetch = globalThis.fetch; originalFetch.call(globalThis, …)`
+    if _text(method) == "method" and (
+        (receiver.type == "member_expression" and _member_name(receiver)[1] == "mock")
+        or (receiver.type == "identifier" and _text(receiver) == "mock" and _imported_from(receiver, root, _NODE_TEST))
+    ):
+        return False  # `t.mock.method(globalThis, "fetch", …)`: Node's test runner replacing one member
+    return None
+
+
+_NODE_TEST = frozenset({"node:test"})
+
+
+def _copied_global_method(name: Node, root: Node, scopes: dict[str, list[Node]]) -> bool:
+    """Whether ``name`` reads a ``const`` (:func:`_copy_declarator`) whose
+    value is a plain named member of the global object other than a loader
+    (``const originalFetch = globalThis.fetch``): handing it the global
+    object as ``this`` gives the method its own receiver back."""
+    binding = _binding_in_scope(name, ts_scope.bindings(root, _text(name)))
+    declarator = binding.parent if binding is not None else None
+    if declarator is None or declarator.type != "variable_declarator" or declarator.child_by_field_name("name") != binding:
+        return False
+    value = _stripped(declarator.child_by_field_name("value"))
+    if value is None or value.type != "member_expression":
+        return False
+    own = value.child_by_field_name("property")
+    return (
+        own is not None and own.type == "property_identifier" and _text(own) not in _UNTAKEN
+        and _is_global(value.child_by_field_name("object") or value, root, scopes) and _copy_declarator(declarator, root)
+    )
+
+
+def _imported_from(name: Node, root: Node, modules: frozenset[str]) -> bool:
+    """Whether the binding of ``name`` in scope is an unaliased import of that
+    name from one of ``modules``."""
+    binding = _binding_in_scope(name, ts_scope.bindings(root, _text(name)))
+    specifier = binding.parent if binding is not None else None
+    if specifier is None or specifier.type != "import_specifier" or specifier.child_by_field_name("alias") is not None:
+        return False
+    statement = specifier
+    while statement is not None and statement.type != "import_statement":
+        statement = statement.parent
+    source = statement.child_by_field_name("source") if statement is not None else None
+    return source is not None and ts_mock_config.plain_string(source) in modules
+
+
 #: Test-library calls that read the global object they are handed and call
 #: nothing on it by a computed name (``fireEvent.resize(window)``, ``expect(window)``).
 _TEST_LIBRARIES = frozenset({"fireEvent", "expect", "screen", "within", "userEvent", "render"})
@@ -1793,19 +2176,48 @@ _GLOBAL_TARGETS = frozenset({"Object.defineProperty", "Object.defineProperties",
 _COMPARISONS = frozenset({"===", "!==", "==", "!=", "in", "instanceof"})
 
 
-def _handed_on(node: Node, runners: frozenset[str]) -> bool:
+def _handed_on(
+    node: Node, runners: frozenset[str], root: Node | None = None, scopes: dict[str, list[Node]] | None = None,
+    path: str | None = None, depth: int = 0,
+) -> bool:
     """Whether the global object (``node``: ``globalThis``, ``window``,
     ``self``, ``global``, or ``window.self``) is used other than as the
     object of a member access, ``typeof``, a type, a comparison, the target
     of ``Object.defineProperty``/``defineProperties``/``assign`` or a
     runner's ``spyOn``: a copy (``const g = globalThis``) reads members no
-    walk sees, by computed names too."""
+    walk sees, by computed names too.
+
+    With ``root``, also none: a ``const`` copy every use of which is none
+    either (:func:`_global_copy` makes the walk judge its members as the
+    global object's), a destructuring of named members
+    (:func:`_named_destructuring`), ``Reflect.get``/``set``/``has``/
+    ``deleteProperty``/``defineProperty`` with it as the target
+    (:func:`_reflected`), the ``this`` of its own named method
+    (``globalThis.fetch.bind(globalThis)``, ``fetch.bind(globalThis)``), the target of an imported
+    ``spyOn`` (:data:`_SPY_MODULES`), and a call of the name (a global
+    object is not callable: ``frames(…)`` is some other ``frames``)."""
     if node.type == "identifier" and wt._in_type(node):
         return False
     outer = _outermost(node)
     parent = outer.parent
     if parent is None:
         return False
+    if root is not None:
+        scopes = {} if scopes is None else scopes
+        if parent.type == "call_expression" and parent.child_by_field_name("function") == outer:
+            return False
+        if parent.type == "variable_declarator" and parent.child_by_field_name("value") == outer:
+            target = parent.child_by_field_name("name")
+            if target is not None and target.type == "object_pattern" and _named_destructuring(target):
+                return False
+            if target is not None and target.type == "identifier" and _copy_declarator(parent, root):
+                return depth > 3 or any(
+                    _handed_on(use, runners, root, scopes, path, depth + 1) for use in _copy_uses(target, root)
+                )
+        if parent.type == "arguments":
+            verdict = _taken_without_handing_on(outer, parent, root, scopes, path)
+            if verdict is not None:
+                return verdict
     if parent.type in ("member_expression", "subscript_expression") and parent.child_by_field_name("object") == outer:
         return False
     if parent.type == "unary_expression" and _text(parent).startswith(("typeof", "void")):
@@ -1854,6 +2266,8 @@ def _bound_around(root: Node, node: Node, scopes: dict[str, list[Node]]) -> bool
             if _ambient(bound):
                 continue
             scope = parent
+            if parent is not None and parent.type in _NAMED_FUNCTIONS and parent.child_by_field_name("name") == bound:
+                scope = parent.parent  # `function frames() {}` binds `frames` where it is declared
             while scope is not None and scope.type not in _BINDING_SCOPES:
                 scope = scope.parent
             if scope is not None:
@@ -1862,6 +2276,9 @@ def _bound_around(root: Node, node: Node, scopes: dict[str, list[Node]]) -> bool
         return True  # the declaration itself (`const self = this`, a `window` parameter)
     return any(s.start_byte <= node.start_byte and node.end_byte <= s.end_byte for s in scopes[name])
 
+
+#: Declarations binding their name in the scope around them, not their own.
+_NAMED_FUNCTIONS = frozenset({"function_declaration", "generator_function_declaration"})
 
 _BINDING_SCOPES = frozenset(
     {
@@ -1900,7 +2317,12 @@ def _loader_doubt(
     kind = node.type
     scopes = {} if scopes is None else scopes
     if _evaluates_code(node):
-        return True  # `eval("require(n)")`, `new Function("n", "return import(n)")`
+        # `eval("require(n)")`, `new Function("n", "return import(n)")`; but
+        # `new Function(code)` over fixed text that loads nothing loads nothing.
+        from flag_cleanup import ts_evaluated_code
+
+        code = ts_evaluated_code.evaluated_code(node, root, path)
+        return code is None or not ts_evaluated_code.loads_nothing(code)
     if kind in ("member_expression", "subscript_expression"):
         is_member, name = _member_name(node)
         obj = _stripped(node.child_by_field_name("object"))
@@ -1909,7 +2331,7 @@ def _loader_doubt(
                 return True
             if name is None and _called(node):
                 return True  # `window[k](…)`, `globalThis[k].importActual(…)`; a plain read or write is none
-            if name in _GLOBAL_ROOTS and _handed_on(node, runners):
+            if name in _GLOBAL_ROOTS and _handed_on(node, runners, root, scopes, path):
                 return True  # `const g = window.self`: a copy of the global object
         if kind == "subscript_expression" and name is None:
             root_node = _member_root(node)
@@ -1937,12 +2359,14 @@ def _loader_doubt(
         if name in _RUNNER_LOADERS:
             # Only the member of a direct call with a literal, which the
             # member access itself answers.
+            if kind == "identifier" and _factory_parameter(node, root, runners):
+                return False  # `vi.mock("./m", async (importActual) => …)`: `importOriginal` by another name
             return not (kind == "property_identifier" and parent is not None and parent.type == "member_expression"
                         and parent.child_by_field_name("property") == node)
         if kind == "property_identifier":
             return False
         if name in _GLOBAL_ROOTS and kind != "shorthand_property_identifier_pattern":
-            return _handed_on(node, runners) and not _bound_around(root, node, scopes)
+            return _handed_on(node, runners, root, scopes, path) and not _bound_around(root, node, scopes)
         if name in runners:
             if parent is None or parent.type in _RUNNER_NAME_HOLDERS:
                 return False
@@ -1957,14 +2381,45 @@ def _loader_doubt(
                 return False  # `const { mock: m } = vi`: each key is read on its own
             if kind == "identifier" and parent.type in ("member_expression", "subscript_expression"):
                 return _stripped(parent.child_by_field_name("object")) != node
-            if parent.type == "unary_expression" and _text(parent).startswith("typeof"):
-                return False
+            if parent.type == "unary_expression" and _text(parent).startswith(("typeof", "void")):
+                return False  # `void vi`: read and discarded
             return True
         if name == "System" and kind != "shorthand_property_identifier_pattern":
             if not system:
                 system.append(_binds_system(root))
             return not system[0]
     return False
+
+
+def _factory_parameter(node: Node, root: Node, runners: frozenset[str]) -> bool:
+    """Whether the identifier ``node`` is, or names, a parameter of a module
+    mock's factory (``vi.mock("./m", async (importActual) => …)``, on a
+    runner object the judgment tracks): the runner passes it the loader of
+    the mocked module itself (Vitest's ``importOriginal``), which the mock's
+    own literal names. Spelled like a runner loader, it is no other one."""
+    binding = _binding_in_scope(node, ts_scope.bindings(root, _text(node)))
+    holder = binding.parent if binding is not None else None
+    if holder is None or holder.type not in ("required_parameter", "optional_parameter") or holder.child_by_field_name("pattern") != binding:
+        if binding is None or binding.parent is None or binding.parent.type not in ("arrow_function",):
+            return False
+        holder = binding  # `async importActual => …`
+    params = holder.parent if holder.parent is not None and holder.parent.type == "formal_parameters" else holder
+    factory = params.parent
+    if factory is None or factory.type not in ("arrow_function", "function_expression", "function"):
+        return False
+    arguments = _outermost(factory).parent
+    call = arguments.parent if arguments is not None and arguments.type == "arguments" else None
+    if call is None or call.type != "call_expression":
+        return False
+    named = [c for c in arguments.named_children if c.type != "comment"]
+    function = call.child_by_field_name("function")
+    receiver = function.child_by_field_name("object") if function is not None and function.type == "member_expression" else None
+    method = function.child_by_field_name("property") if function is not None and function.type == "member_expression" else None
+    return (
+        receiver is not None and receiver.type == "identifier" and _text(receiver) in runners
+        and method is not None and _text(method) in ("mock", "doMock", "unstable_mockModule")
+        and len(named) >= 2 and named[1] == _outermost(factory) and _folded(named[0], root, None) is not None
+    )
 
 
 def _plain_keys(pattern: Node | None) -> bool:
@@ -2023,8 +2478,37 @@ def _evaluates_code(node: Node) -> bool:
             return False  # `expect.any(Function)`: a type to compare against, never called
         return True
     if node.type in ("member_expression", "subscript_expression"):
-        return _member_name(node)[1] in ("eval", "Function")
+        return _member_name(node)[1] in ("eval", "Function") and _may_be_a_window(node.child_by_field_name("object"))
     return False
+
+
+#: Members that hold a window (a global object): the global object's own
+#: names, a document's ``defaultView``, a frame's ``contentWindow``, an
+#: event's ``view``, a window's ``opener``.
+_WINDOW_MEMBERS = _GLOBAL_ROOTS | frozenset({"defaultView", "contentWindow", "view", "opener", "content"})
+
+
+def _may_be_a_window(receiver: Node | None) -> bool:
+    """Whether the receiver of an ``eval``/``Function`` member may be a
+    global object, whose ``eval`` runs code that can load: unless its chain
+    starts at a name the file binds itself (``redis.eval(…)``,
+    ``signals.eval.suiteId``) and passes no member that holds a window
+    (:data:`_WINDOW_MEMBERS`). A global object reaches such a name only by
+    being handed on, which is a doubt where it is (a copy of it is the global
+    object: :func:`_global_copy`). ``this``, a call's result or a name the
+    file does not bind may be one."""
+    current = _stripped(receiver)
+    while current is not None and current.type in ("member_expression", "subscript_expression"):
+        if _member_name(current)[1] in _WINDOW_MEMBERS or _member_name(current)[1] is None:
+            return True
+        current = _stripped(current.child_by_field_name("object"))
+    if current is None or current.type != "identifier":
+        return True
+    root = current
+    while root.parent is not None:
+        root = root.parent
+    scopes: dict[str, list[Node]] = {}
+    return _text(current) in _WINDOW_MEMBERS or not _bound_around(root, current, scopes) or _is_global(current, root, scopes)
 
 
 #: Test matchers that take a constructor to compare a value's type with and
@@ -4195,7 +4679,14 @@ class _Reach:
                 # `fs`, `path`: Node's own, unless a compiler config reads the name as a file.
                 or (spec in wt._NODE_BUILTINS and cross_file_ts.names_package(path, spec, self.repo_dir))
             ):
-                found.append(None)
+                held = _workspace_files(spec, path, self.repo_dir)
+                if held is None:
+                    found.append(None)
+                else:
+                    # A package of the checkout whose entry is a build output
+                    # that is not there: any of its files, followed on.
+                    found.extend(held)
+                    found.extend(_manual_mocks(self.repo_dir).get(_mock_key(spec), ()))
             else:
                 found.extend(_manual_mocks(self.repo_dir).get(_mock_key(spec), ()))  # Jest's mock of a node module
         # A `__mocks__` file beside a module the walk loads replaces it under
@@ -4205,6 +4696,31 @@ class _Reach:
         for target in [t for t in found if t is not None]:
             found.extend(index.get(_mock_key(target), ()))
         return found
+
+
+def _workspace_files(spec: str, reader: str, repo_dir: str) -> list[str] | None:
+    """The files a bare ``spec`` naming a package of the checkout may load
+    when no resolver could name one (its ``exports`` point at a build output
+    that is not there): the entry :func:`ts_workspace.reach` proves, or else
+    every listed script under the package's directory, each walked on. What
+    a build makes of those files is made from them and from what they load,
+    so following them over-attributes. ``None`` (may load anything) unless
+    nothing but the package's own resolution can give the name a meaning
+    (:func:`cross_file_ts.package_outside` ``workspace``: no ``paths``,
+    alias, Babel config, mapper or linked override), or when no file is
+    listed there."""
+    from flag_cleanup import ts_workspace
+
+    reach = ts_workspace.reach(spec, repo_dir)
+    if reach is None or not cross_file_ts.package_outside(reader, spec, repo_dir, runner_scoped=True, workspace=True):
+        return None
+    if reach.entry is not None:
+        return [str(Path(reach.entry).resolve())]
+    held = tuple(str(d.resolve()).rstrip(os.sep) + os.sep for d in reach.directories)
+    listed = [p for p in _state(repo_dir).listing if p.startswith(held)]
+    if reach.files is not None:
+        listed = [p for p in listed if p in reach.files]
+    return listed or None
 
 
 def _mock_key(module: str) -> str:

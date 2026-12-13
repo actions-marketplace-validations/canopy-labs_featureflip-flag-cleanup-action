@@ -143,6 +143,34 @@ def _defined_by_short_var(name: Node) -> bool:
     )
 
 
+def redeclared(declaration: Node, name: Node) -> bool:
+    """Whether ``name`` in the ``:=`` ``declaration`` assigns a variable already
+    declared in the same scope: an earlier statement of its block, or, at a
+    function's top level, a parameter, receiver or named result. Go then
+    declares nothing by that name here, and its uses belong to the earlier
+    declaration. A ``select`` clause's receive variable and a type switch's
+    alias count as declared in the clause's own block. A ``:=`` in a
+    statement's header (``if v, ok := …; ok``) opens a block of its own, so
+    every name there is new."""
+    block = block_of(declaration)
+    if block is None or block.type != "statement_list":
+        return False
+    text = _text(name)
+    if text in clause_names(block):
+        return True
+    earlier = [
+        node
+        for statement in block.named_children
+        if statement.end_byte <= declaration.start_byte
+        for node, _ in _statement_sites(statement)
+    ]
+    body = block.parent
+    function = body.parent if body is not None and body.type == "block" else None
+    if function is not None and function.type in _FUNCTIONS and function.child_by_field_name("body") == body:
+        earlier += [node for node, _ in _parameter_sites(function)]
+    return any(_text(node) == text for node in earlier)
+
+
 def clause_names(block: Node) -> set[str]:
     """The names declared in the block ``block`` BY the header of the clause it is
     the statement list of: a ``select`` clause's ``case v := <-ch:`` and a type
@@ -175,6 +203,23 @@ def _type_parameter_sites(function: Node) -> list[tuple[Node, Binding]]:
         for element in [] if arguments is None else arguments.named_children:
             found += [(n, OPAQUE) for n in element.named_children if n.type == "type_identifier"]
     return found
+
+
+def type_parameter(node: Node, name: str) -> bool:
+    """Whether ``name`` at ``node`` is a type parameter: of a function, method or
+    method receiver enclosing it (its signature included, which :func:`local_binding`
+    does not search), or of a generic type declaration it is written in."""
+    scope = node.parent
+    while scope is not None:
+        if scope.type in _FUNCTIONS and any(_text(n) == name for n, _ in _type_parameter_sites(scope)):
+            return True
+        if scope.type == "type_spec":
+            declared = scope.child_by_field_name("type_parameters")
+            for parameter in [] if declared is None else declared.named_children:
+                if any(_text(n) == name for n in parameter.children_by_field_name("name")):
+                    return True
+        scope = scope.parent
+    return False
 
 
 def _parameter_sites(function: Node) -> list[tuple[Node, Binding]]:
@@ -403,7 +448,7 @@ class Packages:
             node = inner[0]
         if node.type in ("type_identifier", "identifier"):
             name = _text(node)
-            if file.clause is None or local_binding(node, name) is not None:
+            if file.clause is None or local_binding(node, name) is not None or type_parameter(node, name):
                 return None
             return TypeRef(file.directory, file.clause, name)
         if node.type in ("qualified_type", "selector_expression"):
@@ -793,6 +838,194 @@ class KeyProfile:
                 ):
                     return False
         return found
+
+    def registry_read(self, declaration, parameter: str, flag_key: str | None = None) -> bool | str:
+        """Whether ``declaration`` reads its key from an in-house flag registry and returns
+        nothing else, for ``flag_key`` (:func:`flag_cleanup.go_registry.accepts`): ``False``
+        when it is no registry read, ``True`` when it answers the flag from the registry,
+        or why it may not."""
+        from flag_cleanup import go_registry
+
+        return go_registry.accepts(self, declaration, parameter, flag_key)
+
+    def store_read(self, declaration, parameter: str, flag_key: str | None, tests: bool) -> tuple[bool | str, bool]:
+        """``(verdict, per_flag)`` of :func:`flag_cleanup.go_stores.accepts`: whether the whole
+        body is a PostHog payload read or an in-memory composite-key store read of the key."""
+        from flag_cleanup import go_stores
+
+        return go_stores.accepts(self, declaration, parameter, flag_key, tests)
+
+    def _expectation(self, call: Node, file: File) -> bool:
+        """Whether ``call`` is ``R.EXPECT().Name(…)`` on a value ``R`` whose static type is a
+        generated mock (:meth:`_generated_mock`) that declares ``EXPECT`` in its generated
+        file: the call records what the mock answers for those arguments, and reads nothing.
+        ``R`` is typed as :meth:`Packages.static_type` types it, or as a local bound to a
+        call of a repository function whose one declared result is a named type."""
+        function = call.child_by_field_name("function")
+        inner = function.child_by_field_name("operand") if function is not None and function.type == "selector_expression" else None
+        if inner is None or inner.type != "call_expression":
+            return False
+        expect = inner.child_by_field_name("function")
+        arguments = inner.child_by_field_name("arguments")
+        if (
+            expect is None
+            or expect.type != "selector_expression"
+            or (field := expect.child_by_field_name("field")) is None
+            or _text(field) != "EXPECT"
+            or arguments is None
+            or [c for c in arguments.named_children if c.type != "comment"]
+        ):
+            return False
+        receiver = expect.child_by_field_name("operand")
+        if receiver is None:
+            return False
+        owner = self.packages.static_type(receiver, file)
+        if owner is None and receiver.type == "identifier":
+            bound = local_binding(receiver, _text(receiver))
+            if bound is not None and bound.type is None and bound.value is not None:
+                owner = self._call_result_type(bound.value, file)
+        if owner is None or not self._generated_mock(owner.name, self.repo_dir):
+            return False
+        for package_file in self.packages.package(owner.directory, owner.clause):
+            header = package_file.source.split("\npackage ", 1)[0] if not package_file.source.startswith("package ") else ""
+            for declaration in package_file.root.named_children:
+                if declaration.type != "method_declaration" or _text(declaration.child_by_field_name("name")) != "EXPECT":
+                    continue
+                written = _method_receiver_type(declaration)
+                if written is not None and _text(written) == owner.name and _GENERATED_MOCK.search(header):
+                    return True
+        return False
+
+    def testify_mock(self, receiver: Node, file: File) -> bool:
+        """Whether ``receiver``'s static type (typed as :meth:`_expectation` types its
+        receiver) is a struct of this checkout that embeds testify's ``mock.Mock`` and
+        declares none of the methods that embedding promotes for stubbing and asserting
+        (``On``, ``AssertCalled``, ``AssertNotCalled``, ``AssertNumberOfCalls``): so
+        ``receiver.On(…)`` is testify's, and records what the mock answers."""
+        owner = self.packages.static_type(receiver, file)
+        if owner is None and receiver.type == "identifier":
+            bound = local_binding(receiver, _text(receiver))
+            if bound is not None and bound.type is None and bound.value is not None:
+                owner = self._call_result_type(bound.value, file)
+        if owner is None:
+            return False
+        return self._embeds_testify(owner)
+
+    def _embeds_testify(self, owner: TypeRef) -> bool:
+        """Whether struct ``owner`` reaches testify's ``mock.Mock`` through embedded fields
+        (a test helper's ``type wrapped struct{ base }`` over ``type base struct{
+        mock.Mock }`` included), so ``On`` and the ``Assert*`` calls are promoted from it:
+        no type on the way declares one of them, and no embedded field shallower than
+        ``mock.Mock`` is of a type this cannot read (it might promote its own ``On``)."""
+        level = [owner]
+        seen: set[tuple[str, str, str]] = set()
+        for _ in range(4):
+            following: list[TypeRef] = []
+            found = unknown = False
+            for current in level:
+                key = (str(current.directory), current.clause, current.name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if self._declares_promoted(current):
+                    return False
+                struct = self.packages._struct(current)
+                if struct is None:
+                    return False
+                declared_in, body = struct
+                bound_names = {
+                    (_text(alias) if (alias := spec.child_by_field_name("name")) is not None else "mock")
+                    for spec in import_specs(declared_in.root)
+                    if (path := spec.child_by_field_name("path")) is not None
+                    and _text(path).strip('"`') == "github.com/stretchr/testify/mock"
+                }
+                for field_node in body.named_children[0].named_children if body.named_children else []:
+                    if field_node.type != "field_declaration" or field_node.child_by_field_name("name") is not None:
+                        continue
+                    written = field_node.child_by_field_name("type")
+                    if written is not None and written.type == "pointer_type" and written.named_children:
+                        written = written.named_children[0]
+                    if written is None:
+                        unknown = True
+                        continue
+                    package = written.child_by_field_name("package") if written.type == "qualified_type" else None
+                    name = written.child_by_field_name("name") if package is not None else None
+                    if package is not None and name is not None and _text(package) in bound_names and _text(name) == "Mock":
+                        found = True
+                        continue
+                    inner = self.packages.resolve_type(written, declared_in)
+                    if inner is None or self.packages._struct(inner) is None:
+                        unknown = True
+                    else:
+                        following.append(inner)
+            if found:
+                return True  # another field at this depth promoting `On` too would not compile
+            if unknown or not following:
+                return False
+            level = following
+        return False
+
+    def _declares_promoted(self, owner: TypeRef) -> bool:
+        """Whether ``owner``'s package declares a method of ``owner`` that testify's
+        ``mock.Mock`` would otherwise promote (``On``, ``AssertCalled``…)."""
+        for package_file in self.packages.package(owner.directory, owner.clause):
+            for declaration in package_file.root.named_children:
+                if declaration.type != "method_declaration":
+                    continue
+                named = declaration.child_by_field_name("name")
+                written = _method_receiver_type(declaration)
+                if (
+                    named is not None
+                    and _text(named) in _TESTIFY_PROMOTED
+                    and written is not None
+                    and _text(written) == owner.name
+                ):
+                    return True
+        return False
+
+    def _call_result_type(self, value: Node, file: File) -> TypeRef | None:
+        """The named type a call of a repository function returns, when the call resolves
+        to exactly one package-level function of this checkout whose one declared result
+        is a named type (``*T``, ``pkg.T``)."""
+        if value.type != "call_expression":
+            return None
+        function = value.child_by_field_name("function")
+        if function is None:
+            return None
+        if function.type == "identifier":
+            if local_binding(function, _text(function)) is not None or file.clause is None:
+                return None
+            directory, clause, name = file.directory, file.clause, _text(function)
+        elif function.type == "selector_expression":
+            operand = function.child_by_field_name("operand")
+            field = function.child_by_field_name("field")
+            if operand is None or field is None or operand.type != "identifier" or local_binding(operand, _text(operand)) is not None:
+                return None
+            imported = self.packages.imported(file, _text(operand))
+            if imported is None:
+                return None
+            directory, clause, name = imported.directory, imported.clause, _text(field)
+        else:
+            return None
+        found: list[tuple[File, Node]] = []
+        for package_file in self.packages.package(directory, clause):
+            for declaration in package_file.root.named_children:
+                named = declaration.child_by_field_name("name") if declaration.type == "function_declaration" else None
+                if named is not None and _text(named) == name:
+                    found.append((package_file, declaration))
+                elif declaration.type in ("var_declaration", "const_declaration") and any(
+                    _text(n) == name for n, _ in _statement_sites(declaration)
+                ):
+                    return None  # a package-level value of the name: not a function declaration
+        if len(found) != 1:
+            return None
+        declared_in, declaration = found[0]
+        if declaration.child_by_field_name("type_parameters") is not None:
+            return None
+        result = declaration.child_by_field_name("result")
+        if result is None or result.type == "parameter_list":
+            return None  # none, or a parenthesised (possibly several) result list
+        return self.packages.resolve_type(result, declared_in)
 
     def base_names(self, declaration, repo_dir: str) -> set[str] | None:
         """A Go type declares no interface it implements: no external type is known to
@@ -1844,7 +2077,8 @@ class KeyProfile:
         """How ``path``'s calls of ``accessor`` handed the key are made: ``"function"`` for a bare
         call or one on an imported package (it runs a package-level function), ``"method"``
         for one on a value (it runs a method), ``"sdk-method"`` for one on a value declared
-        as a known SDK type whose read of the name takes the key there, ``"unknown"`` when
+        as a known SDK type whose read of the name takes the key there, ``"expectation"`` for
+        a generated mock's ``EXPECT()`` recorder (:meth:`_expectation`), ``"unknown"`` when
         it may be either. None when the file does not parse whole."""
         try:
             text = Path(path).read_text(encoding="utf-8")
@@ -1886,6 +2120,10 @@ class KeyProfile:
                 operand = function.child_by_field_name("operand")
                 if operand is None:
                     form = "unknown"
+                elif name == accessor and self._expectation(node, file):
+                    # A generated mock's `EXPECT()` recorder: it says what the mock will
+                    # answer, and reads nothing (its stub is :mod:`flag_cleanup.mock_stubs`').
+                    form = "expectation"
                 elif operand.type != "identifier":
                     form = "method"  # `a.flags.X()`, `f().X()`: only a value has a selector of its own
                 elif local_binding(operand, _text(operand)) is not None:
@@ -2026,10 +2264,28 @@ def _package_clause(import_path: str, from_file: str) -> str | None:
     return None
 
 
+#: testify ``mock.Mock`` methods a stub or a call assertion is made through.
+_TESTIFY_PROMOTED = frozenset({"On", "AssertCalled", "AssertNotCalled", "AssertNumberOfCalls"})
+
+
 #: Go's generated-code marker naming a mock generator, in a file's leading comment.
 _GENERATED_MOCK = re.compile(
     r"^//\s*Code generated\b[^\n]*\b(?:mockery|MockGen|mockgen|counterfeiter|moq)\b[^\n]*DO NOT EDIT\.\s*$", re.M
 )
+
+
+def _method_receiver_type(method: Node) -> Node | None:
+    """The type identifier a method's receiver names (``T`` of ``(m *T)``); ``None`` for
+    any other spelling."""
+    receiver = method.child_by_field_name("receiver")
+    written = (
+        next((p.child_by_field_name("type") for p in receiver.named_children if p.type == "parameter_declaration"), None)
+        if receiver is not None
+        else None
+    )
+    if written is not None and written.type == "pointer_type" and len(written.named_children) == 1:
+        written = written.named_children[0]
+    return written if written is not None and written.type == "type_identifier" else None
 
 
 def _may_hold_function(spec: Node) -> bool:

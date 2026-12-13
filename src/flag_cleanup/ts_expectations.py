@@ -15,6 +15,7 @@ verdict.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 
 from tree_sitter import Node
@@ -147,3 +148,140 @@ def failing(before: str, after: str, language: str) -> list[str]:
         for text, count in _failing(after, language).items()
         for _ in range(count - old.get(text, 0))
     ]
+
+
+#: Matchers and assertions that something was CALLED with given arguments
+#: (Jest/Vitest, Sinon and Chai-Sinon spellings).
+_CALLED_WITH = re.compile(
+    r"^(?:to(?:HaveBeen|Be)(?:Last|Nth)?Called(?:Exactly)?(?:Once)?With|(?:last|nth)CalledWith"
+    r"|(?:always)?[cC]alled(?:Once|Twice|Thrice)?With(?:Exactly|Match)?(?:Once)?|(?:always)?[cC]alledWithNew)$"
+)
+#: Members through which a test reads what a mock was called with.
+_CALL_RECORDS = re.compile(
+    r"\.\s*(?:mock\s*\.\s*(?:calls|lastCall)|calls|args|firstCall|secondCall|thirdCall|lastCall|getCall|getCalls)\b"
+)
+#: Roots of an assertion statement: ``expect(…)…``, ``expect.soft(…)…``,
+#: Node's and Chai's ``assert``/``assert.*``.
+_ASSERTION_ROOTS = frozenset({"expect", "assert"})
+_NAMES = frozenset({"identifier", "shorthand_property_identifier_pattern", "shorthand_property_identifier"})
+
+
+def _key_names(root: Node, key: str, names: frozenset[str]) -> frozenset[str]:
+    """``names`` (the run's constants proven to hold the key, ``K`` and
+    ``Keys.K``) and every ``const`` of the file whose value is the key."""
+    found = set(names)
+    for node in ts_syntax._walk(root):
+        if node.type != "variable_declarator":
+            continue
+        name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+        if name is not None and name.type == "identifier" and value is not None and _is_key(value, key):
+            found.add(_text(name))
+    return frozenset(found)
+
+
+def _is_key(node: Node, key: str) -> bool:
+    node = _unwrap(node)
+    return node.type in ("string", "template_string") and _text(node)[1:-1] == key
+
+
+def _spells_key(node: Node, key: str, names: frozenset[str]) -> bool:
+    for child in ts_syntax._walk(node):
+        if child.type in ("string", "template_string") and _text(child)[1:-1] == key:
+            return True
+        if child.type in ("identifier", "member_expression") and " ".join(_text(child).split()) in names:
+            return True
+    return False
+
+
+def _negated(chain: Node | None) -> bool:
+    """Whether a matcher chain reads ``.not`` anywhere before its matcher."""
+    while chain is not None and chain.type == "member_expression":
+        label = chain.child_by_field_name("property")
+        if label is not None and _text(label) == "not":
+            return True
+        chain = chain.child_by_field_name("object")
+    return False
+
+
+def _record_names(root: Node) -> frozenset[str]:
+    """Names bound, at any depth and through destructuring, to what a mock
+    recorded (``const calls = m.mock.calls``, ``const [[k]] = m.mock.calls``,
+    ``const first = calls[0]``), to a fixpoint."""
+    bound: set[str] = set()
+    declarators = [n for n in ts_syntax._walk(root) if n.type == "variable_declarator"]
+    while True:
+        grew = False
+        for node in declarators:
+            value = node.child_by_field_name("value")
+            pattern = node.child_by_field_name("name")
+            if value is None or pattern is None or not _records(value, bound):
+                continue
+            for n in [pattern, *ts_syntax._walk(pattern)]:
+                if n.type in _NAMES and _text(n) not in bound:
+                    bound.add(_text(n))
+                    grew = True
+        if not grew:
+            return frozenset(bound)
+
+
+def _records(node: Node, bound: frozenset[str] | set[str]) -> bool:
+    """Whether ``node`` reads what a mock recorded: a call-record member, or
+    a name bound to one."""
+    if _CALL_RECORDS.search(_text(node)):
+        return True
+    return any(n.type == "identifier" and _text(n) in bound for n in ts_syntax._walk(node))
+
+
+def _assertion_root(call: Node) -> str | None:
+    """``expect`` / ``assert`` when ``call``'s callee chain starts there."""
+    node = call.child_by_field_name("function")
+    while node is not None:
+        if node.type == "identifier":
+            return _text(node) if _text(node) in _ASSERTION_ROOTS else None
+        if node.type == "member_expression":
+            node = node.child_by_field_name("object")
+        elif node.type == "call_expression":
+            node = node.child_by_field_name("function")
+        else:
+            return None
+    return None
+
+
+def called_with_key(source: str, language: str, key: str, names: frozenset[str] = frozenset()) -> list[str]:
+    """Each assertion in ``source`` that something was called with the key
+    (the literal, or a constant holding it: ``names``, or a ``const`` of the
+    file): a called-with matcher whose arguments spell it
+    (``expect(m).toHaveBeenCalledWith('k', …)``, ``sinon.assert.calledWith(m,
+    'k')``, ``calledOnceWithMatch``), or an ``expect``/``expect.soft``/``assert``
+    statement that reads a mock's recorded calls (``m.mock.calls``, directly or
+    through a name bound to them) and spells the key. A ``.not`` called-with
+    matcher is not one: it passes once nothing makes the call."""
+    if language not in ("ts", "tsx", "js") or (key not in source and not any(n in source for n in names)):
+        return []
+    found: list[str] = []
+    root = ts_syntax._parse(source, language)
+    names = _key_names(root, key, frozenset(n for n in names if n))
+    records = _record_names(root)
+    for node in ts_syntax._walk(root):
+        if node.type != "call_expression":
+            continue
+        function = node.child_by_field_name("function")
+        arguments = node.child_by_field_name("arguments")
+        if function is None or arguments is None:
+            continue
+        hit = False
+        if function.type == "member_expression":
+            label = function.child_by_field_name("property")
+            subject = function.child_by_field_name("object")
+            if label is not None and _CALLED_WITH.match(_text(label)) and not _negated(subject):
+                hit = _spells_key(arguments, key, names)
+        if not hit and (node.parent is None or node.parent.type not in ("member_expression", "call_expression")):
+            # The outermost call of an assertion statement: `expect(…).x.y(…)`,
+            # `expect.soft(…)…`, `assert.deepStrictEqual(…)`, `assert(…)`. A
+            # `.not` does not exempt it: `calls[0][0]` throws once no call is
+            # recorded, whatever the matcher.
+            if _assertion_root(node) is not None:
+                hit = _records(node, records) and _spells_key(node, key, names)
+        if hit:
+            found.append(" ".join(_text(node).split())[:160])
+    return found

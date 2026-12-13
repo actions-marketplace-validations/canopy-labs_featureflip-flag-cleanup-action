@@ -83,7 +83,7 @@ from typing import Callable, Iterable, Mapping
 
 from tree_sitter import Node
 
-from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, jvm_matchers, key_const, kotlin_sentinel, rule_synthesis, syntax, ts_syntax, ts_tests, unused
+from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, go_test_phases, go_table_stubs, jvm_matchers, key_const, kotlin_sentinel, rule_synthesis, syntax, ts_syntax, ts_tests, unused
 from flag_cleanup.key_const import (
     _CSHARP_FLAG_READ_CALLEES,
     _DART_FLAG_READ_CALLEES,
@@ -140,6 +140,13 @@ TEST_ROWS = "test rows"
 #: removed value, and now runs with the kept one; carries the member and its
 #: line, for review.
 REBUILT = "rebuilt with the kept value"
+#: A C# stub of the read kept, answering the kept literal, because a read of
+#: the key survives the run (:func:`_pinned_stub`); carries the line as left.
+PINNED_STUB = "stub pinned to the kept value"
+#: What hides a pinned stub's read from the engine while it runs: prefixed to
+#: the read's name, it is no accessor the rules or the passes match, and
+#: :func:`unpin` takes it out again before anything judges the result.
+PIN_MARK = "__ff_pinned_"
 #: A C# test with a phase cut (:data:`TEST_PHASE`) whose name still states
 #: the branch the cut took (``…_UntilTheGateIsOn``); carries the test's name
 #: (:mod:`flag_cleanup.cs_kept_tests`).
@@ -218,6 +225,68 @@ def _cs_returns(methods: str, value: str) -> str:
         rf"(?:(?:Value)?Task\s*\.\s*FromResult{generic}|new\s+ValueTask\s*<\s*bool\s*>)\s*\(\s*"
     )
     return rf"(?:{methods})\(\s*(?P<wrapped>{wrapper})?{value}\s*(?(wrapped)\)\s*)\)"
+
+#: A C# stub's answer, wherever its statement spells it: what a pin rewrites.
+_STUB_ANSWER = re.compile(_cs_returns(r"\b(?:Returns(?:Async|ForAnyArgs)?)", _VALUE))
+#: A Moq setup anywhere in a stub's statement: never pinned. A pinned setup is
+#: one the test no longer reaches, so anything that verifies every setup of its
+#: mock fails the test, and the mock's object reaches code the run cannot read
+#: (an extension method, a package helper, a fixture, reflection over a field)
+#: that can take the mock back and do that.
+_MOQ_SETUP = re.compile(r"\.\s*Setup\w*\s*\(")
+
+
+def _pinned_stub(
+    node: Node, data: bytes, mention: re.Pattern[str], treatment: bool, flag_key: str, checkout: str | None
+) -> str | None:
+    """``node``, a C# stub of the read, answering the kept literal, with its
+    read hidden from the engine (:data:`PIN_MARK`) and the key spelled as a
+    string; ``None`` when its statement does not spell exactly one answer
+    this can rewrite, or spells the key in a way it cannot, and for every
+    Moq setup (:data:`_MOQ_SETUP`).
+
+    A read of the key the run leaves still asks the double, so the double must
+    go on answering what the fold gives every read it took: the kept value.
+    The key is spelled ``"<key>"`` because the constant it named may be one
+    the run deletes, or one a proven reader must stop naming.
+    """
+    text = _text(node, data)
+    answers = list(_STUB_ANSWER.finditer(text))
+    if PIN_MARK in text or len(answers) != 1 or _MOQ_SETUP.search(text) is not None:
+        return None
+    group = "value" if answers[0].group("value") is not None else "param"
+    edits = [(*answers[0].span(group), "true" if treatment else "false")]
+    literal = f'"{flag_key}"'
+    names: frozenset[str] | None = None
+    for read in mention.finditer(text):
+        edits.append((read.start(), read.start(), PIN_MARK))
+        opened = text.index("(", read.start())
+        start = opened + 1 + (len(text[opened + 1 : read.end()]) - len(text[opened + 1 : read.end()].lstrip()))
+        spelled = text[start : read.end()]
+        if spelled == literal:
+            continue
+        named = re.fullmatch(r"(?:nameof\s*\(\s*)?(?:@?[A-Za-z_]\w*\s*\.\s*)*@?([A-Za-z_]\w*)(\s*\))?", spelled)
+        if named is None or spelled.startswith("nameof") != (named.group(2) is not None):
+            return None
+        if spelled.startswith("nameof"):
+            if named.group(1) != flag_key:
+                return None
+        else:
+            if names is None:
+                names = _checkout_key_names(checkout, flag_key) if checkout else frozenset()
+            if named.group(1) not in names:
+                return None  # an enum member, or a name this cannot tell is the key's string
+        edits.append((start, read.end(), literal))
+    if len(edits) == 1:
+        return None
+    for start, end, replacement in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
+        text = text[:start] + replacement + text[end:]
+    return text
+
+
+def unpin(text: str) -> str:
+    """``text`` with every pinned stub's read spelled as the customer wrote it."""
+    return text.replace(PIN_MARK, "")
 
 #: The words a statement must hold to be a test-double line at all. A read
 #: with none of them is a real read, and the engine folds it.
@@ -1982,14 +2051,52 @@ def _resolve_ts_wrappers(
 
 
 def _go_patterns(read: str, key: str) -> list[tuple[str, str]]:
-    calls = r"(?:\s*\.\s*(?:Times|MinTimes|MaxTimes|AnyTimes)\(\s*\d*\s*\))*"
-    return [
-        (
-            STUB,
-            rf"{_MOCK}\s*\.\s*EXPECT\(\s*\)\s*\.\s*(?:{read})\(\s*{key}{_TAIL}"
-            rf"{calls}\s*\.\s*Return\(\s*{_BOOL}\s*\){calls}",
-        ),
-    ]
+    return _go_call_patterns(rf"(?:{read})\(\s*{key}")
+
+
+#: One Go call argument: no comma outside its own brackets.
+_GO_ARGUMENT = rf"(?:[^(),]|\({_BALANCED}\))+"
+#: The repetition calls a gomock or mockery expectation takes around its `Return`.
+_GO_EXPECTATION_CALLS = r"(?:\s*\.\s*(?:Times|MinTimes|MaxTimes|AnyTimes|Maybe|Once|Twice)\(\s*\d*\s*\))*"
+#: A stub's value: a literal, or a field of a table-driven test's row (:mod:`flag_cleanup.go_table_stubs`).
+_GO_VALUE = r"(?:(?P<value>true|false)|(?P<row>[A-Za-z_]\w*)\s*\.\s*(?P<field>[A-Za-z_]\w*))"
+
+
+def _testify_stub(statement: Node, source: str, checkout: tuple[str, str] | None) -> bool:
+    """Whether every testify-shaped ``On`` call in ``statement`` is made on a testify mock
+    (:func:`flag_cleanup.go_testify.is_mock`)."""
+    from flag_cleanup import go_testify
+
+    if checkout is None:
+        return False
+    calls = [n for n in _walk(statement) if go_testify.method_call(n) is not None]
+    return bool(calls) and all(
+        go_testify.is_mock(go_testify.method_call(c)[0], checkout[1], source, checkout[0]) for c in calls
+    )
+
+
+def _go_read_call(accessors: tuple[str, ...], key: str, on: bool = False) -> str:
+    """The read names, each opened up to the key at the position the rules read it
+    there (:func:`flag_cleanup.go_handle_reads.readers_of`): ``IsEnabled(ctx, KEY``.
+    With ``on``, testify's spelling of the same call: ``On("IsEnabled", ctx, KEY``."""
+    from flag_cleanup import go_handle_reads  # it imports this module
+
+    branches = []
+    for at, names in go_handle_reads.readers_of(accessors).items():
+        alternation = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+        leading = rf"(?:{_GO_ARGUMENT},\s*){{{at}}}" if at else ""
+        opened = rf'On\(\s*"(?:{alternation})"\s*,\s*' if on else rf"(?:{alternation})\(\s*"
+        branches.append(rf"{opened}{leading}{key}")
+    return "(?:" + "|".join(branches) + ")"
+
+
+def _go_call_patterns(call: str, on: str | None = None) -> list[tuple[str, str]]:
+    value = rf"{_GO_EXPECTATION_CALLS}\s*\.\s*Return\(\s*{_GO_VALUE}\s*\){_GO_EXPECTATION_CALLS}"
+    found = [(STUB, rf"{_MOCK}\s*\.\s*EXPECT\(\s*\)\s*\.\s*{call}{_TAIL}{value}")]
+    if on is not None:
+        # testify: `m.On("IsEnabled", ctx, KEY).Return(v)`, the method named in a string.
+        found.append((STUB, rf"(?P<on>){_MOCK}\s*\.\s*{on}{_TAIL}{value}"))
+    return found
 
 
 #: A C# receiver chain, which may hold a generic call:
@@ -2228,7 +2335,10 @@ def _reads(language: str, accessors: tuple[str, ...], source: str) -> str:
     which the pre-pass then refuses with the file named. The callee SET stays
     the pre-pass's own object; only its use is gated.
     """
-    names = _PROFILES[language].reads | set(accessors)
+    names = _PROFILES[language].reads | (
+        # A Go accessor may be spelled with its key's position (`IsEnabled[1]`).
+        {rule_synthesis.plain_name(a) for a in accessors} if language == "go" else set(accessors)
+    )
     of = kotlin_sentinel.OPENFEATURE_FUNCTION_NAME
     if (
         language == "kt"
@@ -2626,6 +2736,8 @@ def resolve(
     removed_default: ts_tests.FlagDefault | None = None,
     receiver_types: frozenset[str] | None = None,
     receiver_root: str | None = None,
+    cs_root: tuple[str, str] | None = None,
+    pin_kept: bool = False,
 ) -> tuple[str, list[Removal]]:
     """``source`` with every decidable test-double line resolved; what went.
 
@@ -2641,6 +2753,9 @@ def resolve(
     ``receiver_types`` (C#, a configured accessor's stubs): the types a stub of
     the accessor may be on (:mod:`flag_cleanup.cs_stub_receivers`); a stub on
     any other receiver, or one this cannot type, is no recognised stub.
+
+    ``pin_kept`` (C#, the key's doubles): a stub line that would go stays,
+    answering the kept literal (:func:`_pinned_stub`).
 
     Pure: no file is read or written. See the module docstring for the policy.
     """
@@ -2686,6 +2801,7 @@ def resolve(
     defaults = dict(wrapper.owner_defaults) if fakes else {}
     decided: dict[tuple[int, int], bool] = {}
     setter_mention: re.Pattern[str] | None = None
+    on_mention: re.Pattern[str] | None = None
     if wrapper is not None:
         if (
             language not in ("java", "kt", "csharp")
@@ -2731,6 +2847,12 @@ def resolve(
             key = cs_matched_key(key)
         scope_key = _key(flag_key, all_consts, jvm, mockk_scope=True) if language == "kt" else key
         mention = re.compile(rf"\b(?:{reads})\s*\(\s*{scope_key}")
+        go_call = _go_read_call(accessors, key) if language == "go" else None
+        go_on = _go_read_call(accessors, key, on=True) if language == "go" else None
+        if go_call is not None:
+            # Each read name with its key where the rules read it (`IsEnabled(ctx, KEY`).
+            mention = re.compile(rf"\b{go_call}")
+            on_mention = re.compile(rf"\.\s*{go_on}")
         if setter_names:
             names = "|".join(re.escape(n) for n in sorted(setter_names, key=len, reverse=True))
             setter_mention = re.compile(f"(?<![\\w$])(?:{names})\\s*\\((?:[^()]|\\([^()]*\\))*?{key}")
@@ -2748,7 +2870,13 @@ def resolve(
                     checkout[1] if checkout else "", root, spellings, checkout[0] if checkout else "", setter_names
                 )
             } if checkout else {}
-        built = _kotlin_patterns(reads, key, scope_key) if language == "kt" else profile.patterns(reads, key)
+        built = (
+            _kotlin_patterns(reads, key, scope_key)
+            if language == "kt"
+            else _go_call_patterns(go_call, go_on)
+            if go_call is not None
+            else profile.patterns(reads, key)
+        )
         patterns = [(kind, re.compile(p)) for kind, p in built]
         if language in _TS_LANGUAGES:
             sinon = _sinon_patterns(reads, key, _sinon_names(source, reads))
@@ -2769,6 +2897,8 @@ def resolve(
     def describes(text: str) -> bool:
         if setter_mention is not None and setter_mention.search(text):
             return True
+        if on_mention is not None and on_mention.search(_code_only(text)):
+            return True  # testify names the method in a string, beside no DSL word
         return _describes_read(text, mention) or (knob_mention is not None and bool(knob_mention.search(text)))
 
     statements = _statements(root, data, profile, describes)
@@ -2792,7 +2922,7 @@ def resolve(
         def admits(text: str) -> bool:
             if reads_own is None or not reads_own.search(text):
                 return True  # an SDK read's double, judged as before
-            kind = cs_stub_receivers.receiver_type(text, own, typed_source())
+            kind = cs_stub_receivers.receiver_type(text, own, typed_source(), receiver_root)
             return kind is not None and kind in receiver_types
 
     return _apply(
@@ -2800,6 +2930,10 @@ def resolve(
         wrapper=wrapper, siblings=siblings, fakes=bool(fakes), owners=owners,
         knob_writes=patterns[-1][1] if knob_holders else None, defaults=defaults, checkout=checkout,
         decided=decided, removed_default=removed_default, flag_key=flag_key, admits=admits,
+        class_pins=(
+            (mention, re.compile(key), cs_root) if language == "csharp" and wrapper is None else None
+        ),
+        pin_kept=pin_kept,
     )
 
 
@@ -2998,11 +3132,29 @@ def _apply(
     removed_default: ts_tests.FlagDefault | None = None,
     flag_key: str = "",
     admits: Callable[[str], bool] | None = None,
+    class_pins: tuple[re.Pattern[str], re.Pattern[str], tuple[str, str] | None] | None = None,
+    pin_kept: bool = False,
 ) -> tuple[str, list[Removal]]:
     """Decide each test or statement from its stubs and delete what goes, with
     the ``extra`` spans another recogniser already decided. ``siblings``,
     ``fakes``, ``owners`` and ``knob_writes`` (what a fake's knob write
-    looks like) are C#'s, and ``siblings`` the JVM's too (see :func:`resolve`)."""
+    looks like) are C#'s, and ``siblings`` the JVM's too (see :func:`resolve`).
+    ``class_pins`` (C#, the key's doubles: the read's mention, the key's
+    spellings, the checkout) decides a setup's or helper's stub of the removed
+    value by the tests it runs before (:mod:`flag_cleanup.cs_class_pins`).
+    ``pin_kept`` (C#, the key's doubles): a stub line that would go is kept
+    instead, answering the kept literal (:func:`_pinned_stub`), since a read
+    of the key outlives the run."""
+    extra = list(extra)
+    # A file already spelling the mark could not be told apart from a pin.
+    pin_kept = pin_kept and class_pins is not None and language == "csharp" and wrapper is None and PIN_MARK not in source
+    #: What :func:`_pinned_stub` kept, for the pull request body.
+    pinned_rows: list[Removal] = []
+    if class_pins is not None and language == "csharp" and wrapper is None:
+        statements, pinned_spans, pinned_rows = _cs_class_pins(
+            data, root, statements, patterns, treatment, admits, class_pins, pin_kept, flag_key
+        )
+        extra += pinned_spans
     # A statement holding another such statement — `it(…, () => { when(…) })`
     # — is a container, not a line of the double. Its inner lines are judged.
     inner = {s.id for s in statements}
@@ -3066,6 +3218,8 @@ def _apply(
     #: A fake's knob written with a ``[Theory]``'s own parameter, whose rows
     #: say the value (:func:`cs_param_pins.theory_write`).
     theory_writes: list[tuple[Node, cs_param_pins.TheoryRows]] = []
+    #: Go: a stub returning a table row's field (:mod:`flag_cleanup.go_table_stubs`).
+    table_stubs: list[tuple[Node, go_table_stubs.TableStub, _Unit]] = []
     nested = (
         _nested_setups(statements, profile, data, patterns, treatment, checkout)
         if language in ("java", "kt") and wrapper is None
@@ -3097,6 +3251,19 @@ def _apply(
             # It runs once the test is over, so it says nothing of the branch
             # the test ran, and goes whatever that was.
             kind = VERIFICATION
+        if kind == STUB and language == "go" and groups.get("on") is not None and not _testify_stub(statement, source, checkout):
+            # `x.On("IsEnabled", …)` on a value no testify mock: not a stub, and no line
+            # this pass may delete.
+            unit.unprovable = True
+            continue
+        if kind == STUB and language == "go" and groups.get("field") is not None:
+            # `m.EXPECT().Read(…).Return(tt.field)`: each table row decides itself.
+            found = go_table_stubs.find(statement, groups["row"], groups["field"])
+            if found is None or unit.kept:
+                unit.unprovable = True
+            else:
+                table_stubs.append((statement, found, unit))
+            continue
         if kind == STUB and groups.get("param") is not None:
             # A knob written from a parameter is decided by a theory's rows
             # alone: a helper's knob write is not a stub pin.
@@ -3233,7 +3400,10 @@ def _apply(
         for _, pin, _ in live:
             defaulted: set[int] = set()
             for call, value in cs_param_pins.calls(root, data, pin, defaulted=defaulted) or ():
-                if value == removed and call.id in defaulted:
+                if value == removed and call.id in defaulted and wrapper is not None:
+                    # A key's own helper is decided by the default too: the
+                    # test runs the removed branch as one taking it from a
+                    # setup does (:mod:`flag_cleanup.cs_class_pins`).
                     defaulted_removed.add(pin.method_start)
                 if value == cs_param_pins.ROWS:
                     # The theory's rows say the value: it goes when none
@@ -3277,7 +3447,14 @@ def _apply(
                 and len(unit.built) == len(unit.constructions)
                 and unit.test.id not in pinned
             ):
-                found = _phases(unit, treatment, doubles, data, checkout)
+                if language == "go":
+                    cut = go_test_phases.phases(
+                        unit.test, unit.name, unit.stubs, treatment, doubles, decided or {}, go_setters.store_methods(),
+                        checkout,
+                    )
+                    found = None if cut is None else [(a, b, Removal(TEST_PHASE, label)) for a, b, label in cut]
+                else:
+                    found = _phases(unit, treatment, doubles, data, checkout)
                 if found is not None:
                     phases.extend(found)
                     lines += [(v, VERIFICATION) for v in unit.verifications]
@@ -3364,12 +3541,34 @@ def _apply(
         lines = [entry for entry in lines if entry not in live_lines] + settled.lines
         rows, relied = settled.rows, settled.relied
         table_fields = settled.fields
+    # A table-driven stub: the rows of the removed value go, the stub goes, and
+    # the field is offered to `go_table_fields`. Only in a unit that is
+    # otherwise silent about the read (no other stub, verification or
+    # unprovable line), and never when every row would go.
+    table_rows: list[tuple[Node, str]] = []
+    for statement, found, unit in table_stubs:
+        if sum(u is unit for _, _, u in table_stubs) > 1:  # identity: units of one dict
+            continue  # two stubs of the key in one test: which one answers is the library's call
+        if unit.unprovable or unit.stubs or unit.verifications or any(
+            t.start_byte <= statement.start_byte and statement.end_byte <= t.end_byte for t, _, _ in tests
+        ):
+            continue
+        doomed = [(row, label) for row, value, label in found.rows if value != treatment]
+        if len(doomed) == len(found.rows):
+            continue
+        lines.append((statement, STUB))
+        table_rows += [(r, label) for r, label in doomed if all(r.id != o.id for o, _ in table_rows)]
+        table_fields = (*table_fields, (found.function, found.field))
     extra = list(extra)
     # A pin whose every call keeps its test still edits: the parameter, the
     # arguments and a construction's literal.
-    if not lines and not tests and not extra and not phases and not raw and not live:
+    if not lines and not tests and not extra and not phases and not raw and not live and not table_rows:
         return source, []
     spans: list[tuple[int, int, Removal | None]] = []
+    for row, label in table_rows:
+        start, end = _line_span(row, data)
+        comma = re.match(rb"[ \t]*,", data[end:])
+        spans.append((start, end + (comma.end() if comma else 0), Removal(TEST, label)))
     for row, label in rows:
         if any(t.start_byte <= row.start_byte and row.end_byte <= t.end_byte for t, _, _ in tests):
             continue
@@ -3385,6 +3584,15 @@ def _apply(
         if any(start <= line.start_byte and line.end_byte <= end for start, end, _ in phases):
             continue
         text = " ".join(_text(line, data).split())
+        pinned = (
+            _pinned_stub(line, data, class_pins[0], treatment, flag_key, class_pins[2][0] if class_pins[2] else None)
+            if pin_kept and kind == STUB
+            else None
+        )
+        if pinned is not None:
+            spans.append((line.start_byte, line.end_byte, pinned))
+            pinned_rows.append(Removal(PINNED_STUB, " ".join(unpin(pinned).split())))
+            continue
         spans.append((*_line_span(line, data), Removal(kind, text)))
     spans += [(start, end, None) for start, end in raw]
     kept_literal = "true" if treatment else "false"
@@ -3428,6 +3636,7 @@ def _apply(
         if isinstance(removal, Removal) and not any(removal is listed for listed in removals):  # identity: removals of one list
             removals.append(removal)
     removals += [Removal(RELIED_ON_DEFAULT, label) for label in relied]
+    removals += pinned_rows
     return result, removals + [_pin_removal(root, data, pin, deleted) for pin in _with_chained(root, data, live)] + [
         Removal(
             TEST_ROWS,
@@ -3440,6 +3649,53 @@ def _apply(
         for call, name in rebuilt
         if not any(t.start_byte <= call.start_byte < t.end_byte for t in deleted)
     ]
+
+
+def _cs_class_pins(
+    data: bytes,
+    root: Node,
+    statements: list[Node],
+    patterns: list[tuple[str, re.Pattern[str]]],
+    treatment: bool,
+    admits: Callable[[str], bool] | None,
+    class_pins: tuple[re.Pattern[str], re.Pattern[str], tuple[str, str] | None],
+    pin_kept: bool = False,
+    flag_key: str = "",
+) -> tuple[list[Node], list[tuple[int, int, Removal | str]], list[Removal]]:
+    """``(statements left to judge, spans decided, stubs pinned)``: the tests
+    a C# setup or helper stub of the removed value runs before, and those
+    stubs, each kept answering the kept literal under ``pin_kept``
+    (:func:`_pinned_stub`)."""
+    from flag_cleanup import cs_class_pins
+
+    read: list[cs_class_pins.Statement] = []
+    for statement in statements:
+        text = _text(statement, data)
+        kind, value, groups = _recognise(text, patterns)
+        if kind in (STUB, VERIFICATION) and admits is not None and not admits(text):
+            kind = None
+        literal = (value == "true") if kind == STUB and groups.get("param") is None and value is not None else None
+        read.append(cs_class_pins.Statement(statement, kind, literal))
+    mention, key, checkout = class_pins
+    decided, doomed, lines = cs_class_pins.decide(
+        root, data, read, treatment, mention, key, checkout,
+        lambda node: _csharp_any_test(node, data),
+        lambda node: _text(node.child_by_field_name("name"), data),
+    )
+    if not decided and not doomed:
+        return statements, [], []
+    spans: list[tuple[int, int, Removal | str]] = [
+        (_with_leading_comments(test, data), test.end_byte, Removal(TEST, name)) for test, name in doomed
+    ]
+    pinned_rows: list[Removal] = []
+    for line in lines:
+        pinned = _pinned_stub(line, data, mention, treatment, flag_key, checkout[0] if checkout else None) if pin_kept else None
+        if pinned is None:
+            spans.append((*_line_span(line, data), Removal(STUB, " ".join(_text(line, data).split()))))
+        else:
+            spans.append((line.start_byte, line.end_byte, pinned))
+            pinned_rows.append(Removal(PINNED_STUB, " ".join(unpin(pinned).split())))
+    return [s for s in statements if s.id not in decided], spans, pinned_rows
 
 
 #: What a test phase may not hold: a jump out of it, a label into it, or a
@@ -4450,6 +4706,12 @@ def _write_exact(path: str, text: str) -> None:
         handle.write(text)
 
 
+def _checkout_of(path: str) -> str:
+    from flag_cleanup import source_index
+
+    return source_index.checkout_root(os.path.dirname(os.path.abspath(path)))
+
+
 @dataclass
 class Prepass:
     """Applies :func:`resolve` to the candidate files and owns the undo."""
@@ -4500,6 +4762,12 @@ class Prepass:
     #: specification of the read is left (:func:`csharp_specifications_left`).
     #: The run refuses.
     unresolved: dict[str, list[str]] = field(default_factory=dict)
+    #: C#, the key's doubles: keep each stub line that would go, answering the
+    #: kept literal (:func:`_pinned_stub`), because a read of the key outlives
+    #: the run. Hidden from the engine until :meth:`unpin`.
+    pin_kept: bool = False
+    #: The absolute paths of the files holding a stub this pass pinned.
+    pinned: set[str] = field(default_factory=set)
 
     def apply(self, paths: list[str]) -> None:
         forwards = self._forwards(paths)
@@ -4536,12 +4804,36 @@ class Prepass:
                     source_index.checkout_root(os.path.dirname(os.path.abspath(path))), tuple(self.accessors)
                 )
                 receiver_types = declared or None  # none declared: a library's accessor, judged as before
+            original = source
+            settled: list[Removal] = []
+            if self.language == "csharp" and wrapper is None and self.accessors:
+                # A theory's rows choosing what a substituted service answers,
+                # in a lambda no statement holds (:mod:`flag_cleanup.cs_theory_substitutes`).
+                from flag_cleanup import cs_theory_substitutes
+
+                source, settled = cs_theory_substitutes.resolve(
+                    source, self.flag_key, self.treatment, self.accessors,
+                    self.key_texts.get(path, frozenset()), _checkout_of(path), self.pin_kept,
+                )
+                # A test whose only subject is a gate attribute the run deletes
+                # (:mod:`flag_cleanup.cs_gate_tests`).
+                from flag_cleanup import cs_gate_tests
+
+                source, gone = cs_gate_tests.resolve(
+                    source, self.flag_key, self.treatment, self.accessors, _checkout_of(path)
+                )
+                settled = [*settled, *gone]
             resolved, removed = resolve(
                 source, self.language, self.flag_key, self.treatment, self.accessors,
                 receiver_types=receiver_types,
                 receiver_root=(
                     source_index.checkout_root(os.path.dirname(os.path.abspath(path)))
                     if receiver_types is not None
+                    else None
+                ),
+                cs_root=(
+                    (_checkout_of(path), os.path.abspath(path))
+                    if self.language == "csharp" and wrapper is None
                     else None
                 ),
                 key_texts=self.key_texts.get(path, frozenset()),
@@ -4551,7 +4843,20 @@ class Prepass:
                 targets=self.targets.get(path),
                 checkout=(self.repo_dir, os.path.abspath(path)) if self.repo_dir is not None else None,
                 removed_default=self.removed_default,
+                pin_kept=self.pin_kept,
             )
+            if self.language == "go" and wrapper is None:
+                from flag_cleanup import go_testify
+
+                left = go_testify.left(
+                    resolved, path, self.repo_dir, self.flag_key, tuple(self.accessors), self.key_texts.get(path, frozenset())
+                )
+                # A pin of an accepted in-memory store's setter the pass could not decide.
+                left += go_setters.left_store_pins(
+                    resolved, self.flag_key, self.key_texts.get(path, frozenset()), tuple(self.accessors)
+                )
+                if left:
+                    self.unresolved[path] = left
             if self.language == "csharp" and wrapper is None:
                 left = csharp_specifications_left(
                     resolved, self.flag_key, tuple(self.accessors), self.key_texts.get(path, frozenset()),
@@ -4559,11 +4864,14 @@ class Prepass:
                 )
                 if left:
                     self.unresolved[path] = left
+            removed = settled + removed
             if not removed:
                 continue
             key = os.path.abspath(path)
+            if any(r.kind == PINNED_STUB for r in removed):
+                self.pinned.add(key)
             self.spelled[key] = path
-            self.originals[key] = source
+            self.originals[key] = original
             self.removals[key] = removed
             self.edited[key] = resolved
             _write_exact(path, resolved)
@@ -4652,6 +4960,23 @@ class Prepass:
         for path, source in self.originals.items():
             _write_exact(path, source)
 
+    def unpin(self, paths: set[str]) -> None:
+        """Spell every pinned stub's read in ``paths`` (absolute: the files
+        any pass pinned a stub in) as the customer wrote it again, on disk and
+        in this pass's record, once the engine is done: anything judging the
+        result then sees the stub as it stays."""
+        for record in (self.originals, self.edited):
+            for path, text in record.items():
+                if path in paths and PIN_MARK in text:
+                    record[path] = unpin(text)
+        for path in paths:
+            try:
+                text = _read_exact(path)
+            except (OSError, UnicodeDecodeError):
+                continue
+            if PIN_MARK in text:
+                _write_exact(path, unpin(text))
+
     def withdraw(self, paths: Iterable[str]) -> None:
         """Undo this pass in ``paths`` and forget it there: a file the engine
         quarantined is reported as left untouched, so it must be."""
@@ -4660,6 +4985,7 @@ class Prepass:
                 _write_exact(path, self.originals.pop(path))
                 self.removals.pop(path, None)
                 self.edited.pop(path, None)
+                self.pinned.discard(path)
 
     def rebase(self, summaries, rewrite: Callable) -> list:
         """Summaries whose "before" is the customer's text, plus a summary for

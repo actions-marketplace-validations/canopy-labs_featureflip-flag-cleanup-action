@@ -274,9 +274,16 @@ def withheld_reason(
         if treatment is not None and dead_branches.supported(language)
         else []
     )
-    if kept_branches and treatment is not None and dead_branches.supported(language):
-        blocks = blocks + _dead_blocks(
-            root, source_bytes, language, consts, profile, accessor_names, not treatment
+    kept_blocks = (
+        _dead_blocks(root, source_bytes, language, consts, profile, accessor_names, not treatment)
+        if kept_branches and treatment is not None and dead_branches.supported(language)
+        else []
+    )
+    sink = _KEPT_SINK.get()
+
+    def set_aside(node: Node) -> bool:
+        return dead_branches.inside(node, blocks) or (
+            dead_branches.inside(node, kept_blocks) and (sink is None or sink(node))
         )
 
     declared_ids = {node.id for const in consts for node in const.name_nodes}
@@ -330,10 +337,7 @@ def withheld_reason(
             (
                 node
                 for node in references
-                if not (
-                    profile.is_removable_read(node, accessor_names)
-                    or dead_branches.inside(node, blocks)
-                )
+                if not (profile.is_removable_read(node, accessor_names) or set_aside(node))
             ),
             None,
         )
@@ -1089,6 +1093,23 @@ def go_file(path: str | None) -> Iterator[None]:
         yield
     finally:
         _GO_FILE.reset(token)
+
+
+#: Which references inside a block the fold KEEPS a ``kept_branches`` question
+#: may leave out (C#: :func:`cs_mention_sinks.is_sink`). ``None``: every one.
+_KEPT_SINK: ContextVar[Callable[[Node], bool] | None] = ContextVar("kept_mention_sink", default=None)
+
+
+@contextlib.contextmanager
+def kept_mention_sink(predicate: Callable[[Node], bool] | None) -> Iterator[None]:
+    """Leave out, for the next ``kept_branches`` question, only the references
+    in a kept block ``predicate`` accepts: a mention whose value cannot reach a
+    flag read. Any other one there withholds the file."""
+    token = _KEPT_SINK.set(predicate)
+    try:
+        yield
+    finally:
+        _KEPT_SINK.reset(token)
 
 
 #: ``(start, end, text)`` of the property reads of the file being asked about

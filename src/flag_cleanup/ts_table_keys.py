@@ -770,12 +770,19 @@ def _hoisted(value: Node | None) -> str | None:
 
 
 def string_ranges(root: Node, shift: int = 0) -> list[tuple[int, int]]:
-    """Byte ranges of string text, moved by ``shift``: a name spelled in it is
-    text, not a reference. A template's substitutions are code and stay out."""
+    """Byte ranges of string and regex literal text, moved by ``shift``: a
+    name spelled in it is text, not a reference. A template's substitutions
+    are code and stay out. Only in a parse with no error: JSX read by a
+    grammar without it lexes as a regex (``<i>{x}</i> && <b>{f[k]}</b>`` holds
+    ``/i> && <b>{f[k]}</``) or a string (``<b>it's {f[k]} Bob's</b>``), and so
+    may any code a parse went wrong on, so there no text is skipped."""
+    if root.has_error:
+        return []
     return [
         (n.start_byte + shift, n.end_byte + shift)
         for n in ts_syntax._walk(root)
-        if n.type == "string" or (n.type == "string_fragment" and n.parent is not None and n.parent.type == "template_string")
+        if n.type in ("string", "regex")
+        or (n.type == "string_fragment" and n.parent is not None and n.parent.type == "template_string")
     ]
 
 

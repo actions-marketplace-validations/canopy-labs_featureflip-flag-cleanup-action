@@ -56,6 +56,9 @@ UNSUPPORTED_FORM = "unsupported-form"
 #: another refusal (:attr:`Profile.readers_need_deletable`). Its own form is
 #: fine; the refusal that keeps the declaration is listed beside it.
 DECLARATION_KEPT = "declaration-kept"
+#: A read the profile proves, in a file a refusal keeps from folding anything
+#: (:attr:`Profile.held_reads`): the read stays as it is, unfolded.
+HELD_READ = "held-read"
 
 #: What a declaration is. A constant can be deleted once every mention of it is
 #: a proven read; an enum entry never is (see :func:`enum_findings`).
@@ -232,6 +235,12 @@ class Resolution:
     #: a file and every kept declaration is named there. The reads fold and the
     #: setters that were proven go, since nothing kept reads the value.
     kept_by_setters: bool = False
+    #: :data:`HELD_READ` rows: each read of a declaration that this run leaves
+    #: unfolded because a refusal in its file (or its file being outside the
+    #: run) keeps the file from folding. Only a profile with
+    #: :attr:`Profile.held_reads` names those in a refused file. A run that
+    #: changes nothing while one stands is refused, never "nothing matched".
+    held_reads: tuple[Refusal, ...] = ()
 
 
 #: ``(module, owner, name)`` -- what a reader's import or qualifier names.
@@ -392,6 +401,18 @@ class Profile:
             tuple[list[KeyReference], list[Refusal]],
         ]
         | None
+    ) = None
+    #: Whether a mention in a block the fold keeps must itself be one
+    #: :attr:`reads_beside_mentions` sets aside (C#: only a mention whose value
+    #: cannot reach a read). Unset, every mention there is set aside.
+    judges_kept_mentions: bool = False
+    #: ``(path, source, declarations, accessors, repo_dir)``: a
+    #: :data:`HELD_READ` row at each read :attr:`references` proves in a file
+    #: it also refuses, and so hands on no read of (C#). Unset, such a file's
+    #: reads are not named, and a run that leaves them changes nothing
+    #: without saying why.
+    held_reads: (
+        Callable[[str, str, tuple[KeyDeclaration, ...], frozenset[str], str], list[Refusal]] | None
     ) = None
     #: ``(repo_dir, names)``: for a profile with :attr:`readers_need_deletable`,
     #: which of the constant ``names`` some file of the checkout may write.
@@ -877,7 +898,33 @@ def _line_of(path: str, needle: str) -> tuple[int, str]:
     return 1, ""
 
 
+#: ``(repo_dir, accessors)`` of the :func:`resolve` call in progress, for a
+#: profile's :attr:`Profile.entry_findings` that has to look past its file
+#: (Dart's entry NAMED like the key). Unset outside one, where such a profile
+#: reports what it cannot judge.
+RESOLVING: ContextVar[tuple[str, frozenset[str]] | None] = ContextVar("resolving", default=None)
+
+
 def resolve(
+    repo_dir: str,
+    language: str,
+    flag_key: str,
+    key_files: list[str],
+    accessors: Iterable[str],
+    *,
+    treatment: bool | None = None,
+) -> Resolution:
+    """Which files read the declarations ``key_files`` hold, and which
+    declarations may go: :func:`_resolve`, with :data:`RESOLVING` set."""
+    accessors = tuple(accessors)
+    token = RESOLVING.set((repo_dir, frozenset(accessors)))
+    try:
+        return _resolve(repo_dir, language, flag_key, key_files, accessors, treatment=treatment)
+    finally:
+        RESOLVING.reset(token)
+
+
+def _resolve(
     repo_dir: str,
     language: str,
     flag_key: str,
@@ -984,6 +1031,7 @@ def resolve(
     readers: dict[str, tuple[KeyReference, ...]] = {}
     kept_mentions: set[str] = set()
     kept_setters: set[str] = set()
+    held: list[Refusal] = []
     # declaring files some mention stops from being deleted
     blocked: set[str] = set(kept_at_home)
     names = {decl.name for decl in unique if decl.kind != DEFAULT_EXPORT}
@@ -1127,8 +1175,14 @@ def resolve(
         spells = spells_a_name_folded if _case_insensitive(path) else spells_a_name
         if source is not None and not spells.search(source):
             continue
-        if path in ignored:
-            continue  # build output: the next build rewrites it, a commit never carries it
+        # Build output: the next build rewrites it, a commit never carries it.
+        # Not so for C#: a generated `.cs` file (a source generator's, one under
+        # `obj/`) can be compiled as it stands, and a declaration it reads must
+        # stay. Such a file is never handed to the run, so it is judged as one
+        # the run does not rewrite.
+        unrewritten = path in ignored
+        if unrewritten and not path.endswith(_IGNORED_READERS):
+            continue
         in_family = path.endswith(family_extensions)
         judge = profile if in_family else _reaching_profile(profile, path)
         if judge is None:
@@ -1142,7 +1196,7 @@ def resolve(
             blocked |= declaring
             kept_whole |= declaring
             continue
-        in_scope = within(Path(path), scope)
+        in_scope = within(Path(path), scope) and not unrewritten
         if not (in_family and in_scope):
             # Never rewritten by this run: outside the directory it
             # transforms, or in another JVM language. It keeps every
@@ -1162,6 +1216,10 @@ def resolve(
                 entry = ref.declaration.entry if ref.declaration is not None else ""
                 if entry not in sites:
                     sites[entry] = _line_of(path, ref.member)
+                line, text = _line_of(path, ref.member)
+                held.append(Refusal(path, line, HELD_READ, text, entry))
+            if refused and judge.held_reads is not None:
+                held.extend(judge.held_reads(path, source, visible, accessor_set, repo_dir))
             reason = UNSUPPORTED_FORM if not in_scope else OTHER_LANGUAGE
             refusals.extend(Refusal(path, line, reason, text, entry) for entry, (line, text) in sites.items())
             blocked |= spelled_in(source, path)
@@ -1196,6 +1254,14 @@ def resolve(
                 kept = without_dead_blocks(path, source, visible, treatment, keep=True)
                 if kept != source:
                     kept_reads, kept_refused = profile.references(path, kept, visible, accessor_set, repo_dir)
+                    if kept_reads and not kept_refused and profile.judges_kept_mentions:
+                        # Each mention in a kept block must itself be one the
+                        # profile sets aside: judged with only the deleted
+                        # blocks blanked, the lenient judge refuses the rest.
+                        _, kept_refused = profile.reads_beside_mentions(
+                            path, without_dead_blocks(path, source, visible, treatment), visible,
+                            accessor_set, repo_dir,
+                        )
                     if kept_reads and not kept_refused:
                         reads = kept_reads
                         kept_mentions.add(path)
@@ -1212,6 +1278,8 @@ def resolve(
                     kept_setters.add(path)
         if reads:
             readers[path] = tuple(reads)
+        elif refused and profile.held_reads is not None:
+            held.extend(profile.held_reads(path, source, visible, accessor_set, repo_dir))
         if refused:
             refusals.extend(refused)
             blocked |= spelled_in(source, path)
@@ -1358,6 +1426,7 @@ def resolve(
         and not home_findings
         and all(r.path in kept_setters for r in refusals)
         and blocked | duplicated <= setter_blocked,
+        held_reads=tuple(dict.fromkeys(held)),
     )
 
 
@@ -1509,6 +1578,22 @@ class _UnparsedUses:
                 text = source.split("\n")[line - 1].strip()
             refusals.extend(Refusal(path, line, UNSUPPORTED_FORM, text, d.entry) for d in decls)
         return refusals
+
+
+#: Ignored files that still read the checkout's constants: a compiler may
+#: take them as they are.
+_IGNORED_READERS = (".cs",)
+
+
+def ignored_reads(resolution: "Resolution", repo_dir: str) -> list[tuple[str, int, str]]:
+    """``(path, line, text)`` of each refusal :func:`resolve` made in an
+    ignored file it still counts as a reader (:data:`_IGNORED_READERS`)."""
+    ignored = _ignored(repo_dir)
+    return [
+        (r.path, r.line, r.text)
+        for r in resolution.refusals
+        if r.path.endswith(_IGNORED_READERS) and str(Path(r.path).resolve()) in ignored
+    ]
 
 
 def _ignored(repo_dir: str, extra_suffixes: frozenset[str] = frozenset()) -> frozenset[str]:

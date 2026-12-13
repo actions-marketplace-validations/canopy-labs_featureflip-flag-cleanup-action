@@ -1069,8 +1069,9 @@ def _aliased_package(resolver, package: str, precise: bool = False) -> bool:
     holding the name still counts. A string that is the specifier of a load
     taking only config helpers or types (``import { defineConfig } from
     "vitest/config"`` redirects nothing; a plugin import still counts),
-    or that sits under ``dedupe``, ``external`` or ``manualChunks`` (which
-    name packages without redirecting them) does not. Every other caller
+    or that sits under ``dedupe``, ``external``, ``noExternal``,
+    ``manualChunks`` or ``optimizeDeps``' ``include``/``exclude`` (which name
+    packages without redirecting them) does not. Every other caller
     gets the wider question: any string holding the name counts.
     """
     from flag_cleanup.ts_default_arguments import _grammar
@@ -1200,14 +1201,30 @@ def _aliased_package(resolver, package: str, precise: bool = False) -> bool:
         return False
 
     def under_listing(node: Node, data: bytes) -> bool:
+        def key(pair: Node) -> str | None:
+            name = pair.child_by_field_name("key" if pair.type == "pair" else "name")
+            return None if name is None else data[name.start_byte : name.end_byte].decode("utf-8", "replace").strip("\"'")
+
         current = node.parent
         while current is not None:
             if current.type in ("pair", "method_definition"):
-                name = current.child_by_field_name("key" if current.type == "pair" else "name")
-                if name is not None and data[name.start_byte : name.end_byte].decode("utf-8", "replace").strip("\"'") in (
-                    "dedupe", "external", "manualChunks"
-                ):
+                named = key(current)
+                if named in ("dedupe", "external", "manualChunks", "noExternal"):
                     return True
+                # Vite's `optimizeDeps: { include: [...], exclude: [...] }`
+                # pre-bundles (or not) a dependency where it is installed;
+                # nothing under its other keys (`esbuildOptions`) is a listing.
+                # Only a string written there, alone or as an array element:
+                # a call there runs code that may do anything.
+                direct = node.parent is not None and (
+                    node.parent.id == current.id
+                    or (node.parent.type == "array" and node.parent.parent is not None and node.parent.parent.id == current.id)
+                )
+                if current.type == "pair" and named in ("include", "exclude") and direct:
+                    holder = current.parent
+                    outer = holder.parent if holder is not None and holder.type == "object" else None
+                    if outer is not None and outer.type == "pair" and key(outer) == "optimizeDeps":
+                        return True
             current = current.parent
         return False
 

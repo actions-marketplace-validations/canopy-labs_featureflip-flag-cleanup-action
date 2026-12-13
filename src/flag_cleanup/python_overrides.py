@@ -23,12 +23,33 @@ on that value, so the whole class goes, the way a TypeScript ``describe`` or a
 Kotlin ``context`` that runs the removed value does. Only a module-level class
 the repository spells nowhere else (no subclass, import or other mention: the
 class decorator is inherited, so a subclass would run the removed value too and
-lose its base), in which no other pin of the flag sets another value (a test
-pinning the kept value refuses the class), and, when it holds the module's
-only tests, whose module no other file names; any other class pin of the
-removed value is left.
+lose its base), in which every other pin of the flag is on one of its tests
+and can be read, and, when it holds the module's only tests, whose module no
+other file names; any other class pin of the removed value is left. A test in
+it pinning only the kept value, by its own decorators, is about the branch
+that stays: it is kept, and the class loses its pin and its other tests, when
+:mod:`flag_cleanup.python_override_classes` shows nothing else the class pin
+covers can reach the flag; otherwise the class is left. A test pinning the
+kept value with a ``with`` in its body ran what is outside that ``with`` on
+the removed value: when that may reach the read, the test pinned both values
+and goes with the class; when it is inert and the ``with`` sits in a loop over
+literal rows, the test is kept like one pinned by its decorator
+(:func:`flag_cleanup.python_override_classes.kept_with_shape`).
 
-A pin this cannot settle is left: one whose value is not a literal, one on a
+A pin inside a test whose ``active=`` is a name is read through the rows
+that bind it (:mod:`flag_cleanup.python_override_values`): a loop over
+literal rows, or the test's parametrization. A test whose rows can pin the
+removed value goes whole, as one pinning it literally does; one whose rows
+all pin the kept value loses the pin. A pin held as a value in a test (a row
+of contexts it enters later) takes the test with it the same way.
+
+A module-level helper pinning the removed value (a ``@contextmanager``
+wrapping ``override_flag``) runs that value in every test that calls it. When
+the only mentions of the helper in the whole checkout are calls inside this
+file's tests, those tests go and the helper, called by nothing left, goes with
+them.
+
+A pin this cannot settle is left: one whose value cannot be read, one on a
 class this does not delete or in a function that is not a test (a pytest
 fixture), and one in a shape this does not read. :func:`refusal_reason` finds what is left after the
 transform, and a removed or unknown value there refuses the flag, because a
@@ -41,13 +62,20 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import mock_stubs, python_patches, source_index, syntax
+from flag_cleanup import (
+    mock_stubs,
+    python_override_classes,
+    python_override_values,
+    python_patches,
+    source_index,
+    syntax,
+)
 from flag_cleanup.mock_stubs import STUB, TEST, Removal
 
 #: The pins ``waffle.testutils`` provides, all ``(name, active)``.
@@ -62,6 +90,9 @@ class _Pin:
     call: Node
     #: The value it pins; ``None`` when that is not a literal.
     value: bool | None
+    #: Every value it can pin (:mod:`flag_cleanup.python_override_values`);
+    #: ``None`` when that cannot be read.
+    values: frozenset[bool] | None = None
 
 
 @dataclass
@@ -100,16 +131,22 @@ def _pins_key(call: Node, flag_key: str, key_texts: frozenset[str]) -> bool:
     return name.type in ("identifier", "attribute") and _text(name) in key_texts
 
 
-def _value(call: Node) -> bool | None:
-    """What the pin sets, when its call says so as a literal and nothing else
-    can change it."""
+def _answer(call: Node) -> Node | None:
+    """The expression the pin's call hands ``active``, when nothing else in
+    the call can change what it pins."""
     positional, keywords = python_patches._arguments(call)
     if len(positional) > 2 or set(keywords) - {"name", "active"}:
         return None
-    answer = keywords.get("active") if len(positional) < 2 else positional[1]
-    if answer is None or (len(positional) == 2 and "active" in keywords):
+    if len(positional) == 2 and "active" in keywords:
         return None
-    return _LITERALS.get(answer.type)
+    return keywords.get("active") if len(positional) < 2 else positional[1]
+
+
+def _value(call: Node) -> bool | None:
+    """What the pin sets, when its call says so as a literal and nothing else
+    can change it."""
+    answer = _answer(call)
+    return None if answer is None else _LITERALS.get(answer.type)
 
 
 def _calls(root: Node, flag_key: str, key_texts: frozenset[str]) -> list[Node]:
@@ -141,6 +178,8 @@ def _test_owning(node: Node, tests: dict[int, _Test]) -> _Test | None:
 
 
 def _kept_edit(pin: _Pin, data: bytes) -> tuple[int, int, bytes] | None:
+    if pin.node.type == "call":
+        return None  # held as a value: nothing to unwrap
     if pin.node.type == "decorator":
         return (
             python_patches._line_start(data, pin.node.start_byte),
@@ -153,10 +192,17 @@ def _kept_edit(pin: _Pin, data: bytes) -> tuple[int, int, bytes] | None:
     return python_patches._with_edit(pin.node, data)
 
 
-def _mentions(text: str, name: str, word: re.Pattern[str], skip: tuple[int, int] | None) -> int:
+def _mentions(
+    text: str,
+    name: str,
+    word: re.Pattern[str],
+    skip: tuple[int, int] | None,
+    harmless: Callable[[Node], bool] | None = None,
+) -> int:
     """How many times ``text``'s code mentions ``name``: as an identifier, or
     inside a string that is not a docstring. Comments and docstrings only
-    describe it; ``skip`` is a byte span not to count (the class itself)."""
+    describe it; ``skip`` is a byte span not to count (the class itself), and
+    a string ``harmless`` accepts is not counted either."""
     root = syntax._parse(text, "python")
     if root.has_error:
         return len(word.findall(text))
@@ -169,8 +215,79 @@ def _mentions(text: str, name: str, word: re.Pattern[str], skip: tuple[int, int]
         elif node.type == "string" and word.search(_text(node)):
             parent = node.parent
             docstring = parent is not None and parent.type == "expression_statement" and len(parent.named_children) == 1
-            count += 0 if docstring else 1
+            count += 0 if docstring or harmless is not None and harmless(node) else 1
     return count
+
+
+#: A Python file that is test code: a runner may collect it, and what it spells may select a test.
+_TEST_PATH = re.compile(
+    r"(?:^|/)(?:tests?|testing)/|(?:^|/)(?:test_|tests_)[^/]*\.py$|_tests?\.py$|(?:^|/)tests?\.py$"
+    r"|(?:^|/)conftest\.py$"
+)
+
+
+def _names_kept_data(text: str, name: str, kept_data: frozenset[str], gone: frozenset[str]) -> bool:
+    """Whether every spelling of class ``name`` in ``text`` is ``name.<ATTR>``
+    for a data attribute the class keeps (a whole identifier), and ``text``
+    spells no test this removal deletes."""
+    if gone and re.search(r"(?<![\w])(?:" + "|".join(re.escape(g) for g in sorted(gone)) + r")(?![\w])", text):
+        return False
+    found = False
+    for match in re.finditer(r"(?<![\w])" + re.escape(name) + r"(?![\w])", text):
+        found = True
+        after = match.end()
+        attribute = re.match(r"\.([A-Za-z_]\w*)", text[after:])
+        if attribute is None or attribute.group(1) not in kept_data:
+            return False
+        if text[after + len(attribute.group(0)) : after + len(attribute.group(0)) + 1] == ".":
+            return False
+    return found
+
+
+def _selects_nothing(
+    string: Node,
+    name: str,
+    kept_data: frozenset[str],
+    test_file: bool,
+    gone: frozenset[str] = frozenset(),
+    texts: list[str] | None = None,
+    foreign: Callable[[str], bool] | None = None,
+) -> bool:
+    """Whether every spelling of class ``name`` in ``string`` is followed by
+    something that cannot be one of the class's tests: ``.<ATTR>`` for a data
+    attribute the class keeps. A formatted string of a file that is not test
+    code may also open a placeholder there (``Cls.{registry}``, a message
+    naming which registry of the class to edit) only when that is PROVABLY
+    no selection: every string it can evaluate to, with the strings it is
+    implicitly concatenated with, is a finite set
+    (:func:`python_override_classes.formatted_values`), each of them names
+    only kept data and no deleted test (``gone``), and its module spells
+    nothing that may run a command or a test runner
+    (:func:`python_override_classes.runs_commands`). A class that loses only
+    some tests is still there for a runner handed its name; only a deleted
+    test, a subclass or a lookup of the class by name could go wrong."""
+    raw = string.text
+    start = next((c for c in string.children if c.type == "string_start"), None)
+    formatted = start is not None and b"f" in start.text.lower()
+    placeholders = {c.start_byte - string.start_byte for c in string.named_children if c.type == "interpolation"}
+    opens = any(
+        raw[m.end() : m.end() + 1] == b"." and m.end() + 1 in placeholders
+        for m in re.finditer(rb"(?<![\w])" + re.escape(name.encode()) + rb"(?![\w])", raw)
+    )
+    if not opens:
+        return _names_kept_data(raw.decode("utf-8", "replace"), name, kept_data, frozenset())
+    if not formatted or test_file:
+        return False
+    unit = string.parent if string.parent is not None and string.parent.type == "concatenated_string" else string
+    values = python_override_classes.formatted_values(unit, texts, foreign)
+    if values is None:
+        return False
+    root = unit
+    while root.parent is not None:
+        root = root.parent
+    if python_override_classes.runs_commands(root):
+        return False
+    return all(_names_kept_data(v, name, kept_data, gone) for v in values)
 
 
 #: Text files bigger than this are not read for a class's name.
@@ -210,17 +327,41 @@ def _read_text(file: Path) -> str | None:
     return raw.decode("utf-8", "replace")
 
 
-def _spelled_elsewhere(repo_dir: str, name: str, path: str | None, span: tuple[int, int]) -> bool:
+def _spelled_elsewhere(
+    repo_dir: str,
+    name: str,
+    path: str | None,
+    span: tuple[int, int],
+    kept_data: frozenset[str] | None = None,
+    gone: frozenset[str] = frozenset(),
+) -> bool:
     """Whether anything in the checkout names class ``name`` outside ``span``
     of ``path`` (the class, decorators included): a Python file's code (a
     subclass, an import, a string), or any other text file at all
-    (:func:`_other_text_files`). A file that cannot be read counts as one."""
+    (:func:`_other_text_files`). A file that cannot be read counts as one.
+    ``kept_data`` (a class that stays, losing some tests) holds its data
+    attributes: a Python string naming only those, or a placeholder after the
+    class (:func:`_selects_nothing`), is not counted."""
     word = re.compile(rf"(?<![\w]){re.escape(name)}(?![\w])")
     own = str(Path(path).resolve()) if path is not None else None
+    root_dir = Path(source_index.checkout_root(repo_dir)).resolve()
     try:
         python = [Path(f.path) for f in source_index.files(repo_dir, (".py", ".pyi"), with_ignored=True)]
     except ValueError:
         python = [Path(f.path) for f in source_index.files(repo_dir, (".py",), with_ignored=True)]
+    # Every Python text, for a placeholder free in its function
+    # (:func:`python_override_classes.formatted_values`).
+    texts: list[str] = []
+    for file in python:
+        try:
+            texts.append(file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError):
+            return True
+    # For a placeholder another file only reads as `module.NAME`
+    # (:func:`python_override_classes._attribute_loads_only`).
+    checkout = python_override_classes._Checkout(repo_dir)
     for file in python:
         try:
             text = file.read_text(encoding="utf-8")
@@ -231,7 +372,21 @@ def _spelled_elsewhere(repo_dir: str, name: str, path: str | None, span: tuple[i
         if not word.search(text):
             continue
         mine = own is not None and str(file.resolve()) == own
-        if _mentions(text, name, word, span if mine else None):
+        harmless = None
+        if kept_data is not None:
+            try:
+                relative = file.resolve().relative_to(root_dir).as_posix()
+            except ValueError:
+                relative = file.as_posix()
+            test_file = _TEST_PATH.search(relative) is not None
+
+            def harmless(node: Node, test_file: bool = test_file, file: Path = file) -> bool:
+                return _selects_nothing(
+                    node, name, kept_data, test_file, gone, texts,
+                    lambda free: python_override_classes._attribute_loads_only(free, str(file), checkout),
+                )
+
+        if _mentions(text, name, word, span if mine else None, harmless):
             return True
     for file in _other_text_files(repo_dir):
         try:
@@ -243,6 +398,46 @@ def _spelled_elsewhere(repo_dir: str, name: str, path: str | None, span: tuple[i
         if text is not None and word.search(text):
             return True
     return own is None
+
+
+def _names_spelled_elsewhere(
+    repo_dir: str, names: set[str], path: str, spans: list[tuple[int, int]]
+) -> bool:
+    """Whether any of ``names`` (tests this removal deletes) is spelled in the
+    checkout outside ``spans`` of ``path`` (their own code): in any Python
+    file's text (an identifier, a string, a comment) or any other text file.
+    A file that cannot be read counts as one. A spelling followed by ``.py``
+    (``tests/test_v2_pages.py``, a module file) names a module, which cannot
+    select a method, so it is not counted; ``Cls.test_x``, ``::test_x`` and
+    ``-k test_x`` are."""
+    if not names:
+        return False
+    word = re.compile(
+        r"(?<![\w])(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")(?![\w])(?!\.py\b)"
+    )
+    own = str(Path(path).resolve())
+    for f in source_index.files(repo_dir, (".py",), with_ignored=True):
+        try:
+            data = f.path.read_bytes()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if str(f.path.resolve()) == own:
+            for start, end in sorted(spans, reverse=True):
+                data = data[:start] + data[end:]
+        if word.search(data.decode("utf-8", "replace")):
+            return True
+    for file in _other_text_files(repo_dir):
+        try:
+            text = _read_text(file)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if text is not None and word.search(text):
+            return True
+    return False
 
 
 def _module_named_elsewhere(repo_dir: str, path: str) -> bool:
@@ -272,11 +467,28 @@ def _module_named_elsewhere(repo_dir: str, path: str) -> bool:
     return False
 
 
+@dataclass
+class _Partial:
+    """A class pinned to the removed value whose kept-value tests stay: the
+    rest of its tests go, and so does the class pin."""
+
+    drop: list[_Test]
+    pin: _Pin
+
+
 def _removed_value_class(
-    pin: _Pin, calls: list[Node], tests: dict[int, _Test], treatment: bool, repo_dir: str | None, path: str | None
-) -> _Test | None:
+    pin: _Pin,
+    calls: list[Node],
+    tests: dict[int, _Test],
+    treatment: bool,
+    repo_dir: str | None,
+    path: str | None,
+    root: Node | None = None,
+    flag_key: str = "",
+) -> _Test | _Partial | None:
     """The test class ``pin`` decorates, when it pins the removed value and
-    goes whole (see the module docstring); ``None`` leaves it."""
+    goes whole, or loses every test but those pinned to the kept value (see
+    the module docstring); ``None`` leaves it."""
     if repo_dir is None or pin.node.type != "decorator" or pin.value is None or pin.value is treatment:  # identity: bools
         return None
     outer = pin.node.parent
@@ -293,14 +505,65 @@ def _removed_value_class(
         # A pin of the flag outside its tests (a fixture, `setUp`): left, as anywhere.
         if call.id not in pinned:
             return None
-    # Every other pin in it must be the removed value too: a test pinning the
-    # kept value (or one this cannot read) is about the branch that stays, and
-    # part of it ran the class's removed value, so the class is left.
-    if any(p.value is not pin.value for t in inside for p in t.pins):  # identity: bools
+    # A pin in it this cannot read leaves the class.
+    if any(p.values is None for t in inside for p in t.pins):
         return None
+    # A test pinning only the kept value is about the branch that stays, and
+    # part of it ran the class's removed value: it stays only when that part
+    # is shown not to reach the flag (python_override_classes).
+    kept: list[_Test] = []
+    for test in inside:
+        if not test.pins or any((not treatment) in p.values for p in test.pins):
+            continue
+        # The test's own pin must be the class pin's kind: a switch and a flag
+        # of one name are two things, and only the pinned one is the read's.
+        if path is None or root is None or not all(
+            p.node.type in ("decorator", "with_item") and p.value is treatment and _pin_name(p.call) == _pin_name(pin.call)  # identity: bools
+            for p in test.pins
+        ):
+            return None
+        if any(p.node.type == "with_item" for p in test.pins):
+            # Pinned in its body: what runs outside the `with` ran the class's
+            # removed value. A test that read there pinned both values and
+            # goes with the class's other tests.
+            if any(p.node.type != "with_item" for p in test.pins):
+                return None
+            shape = python_override_classes.kept_with_shape(
+                test.node, [p.node for p in test.pins], definition, root, repo_dir
+            )
+            if shape == python_override_classes.BOTH:
+                continue
+            if shape is None:
+                return None
+        kept.append(test)
     name = _text(definition.child_by_field_name("name"))
-    if not name or _spelled_elsewhere(repo_dir, name, path, (outer.start_byte, outer.end_byte)):
+    kept_data = frozenset(python_override_classes.class_data(definition)) if kept else None
+    if kept:
+        # The strings naming the class's data are no selection only while no
+        # test this deletes is spelled anywhere else: a runner handed one
+        # would then fail.
+        body = definition.child_by_field_name("body")
+        gone = [t for t in inside if t not in kept and body is not None and t.outer.parent is not None and t.outer.parent.id == body.id]
+        gone_names = {t.name for t in gone if t.name}
+        if _names_spelled_elsewhere(
+            repo_dir, gone_names, path, [(t.outer.start_byte, t.outer.end_byte) for t in gone]
+        ):
+            kept_data = None
+    if not name or _spelled_elsewhere(
+        repo_dir, name, path, (outer.start_byte, outer.end_byte), kept_data,
+        frozenset(t.name for t in inside if t not in kept and t.name),
+    ):
         return None
+    if kept:
+        if not python_override_classes.survives(
+            outer, pin.node, [t.node for t in kept], path, root, repo_dir, frozenset({flag_key})
+        ):
+            return None
+        # Only the class's own tests go: a test function nested in a kept
+        # test is part of it.
+        body = definition.child_by_field_name("body")
+        drop = [t for t in inside if t not in kept and body is not None and t.outer.parent is not None and t.outer.parent.id == body.id]
+        return _Partial(drop, pin)
     # A module whose only tests these are is left with none: a runner told to
     # run it by name (a CI job, a label list) would fail.
     if path is None or (
@@ -309,6 +572,106 @@ def _removed_value_class(
     ):
         return None
     return _Test(definition, name, outer)
+
+
+#: Decorators a helper may carry and still be called only for what it does.
+_HELPER_DECORATORS = frozenset({"contextmanager", "contextlib.contextmanager"})
+
+
+#: Statements that can pass over what follows them. A nested ``def`` or
+#: ``class`` only binds a name (one that raised would have failed the test).
+_COMPOUND = frozenset(
+    {"if_statement", "for_statement", "while_statement", "try_statement", "with_statement", "match_statement"}
+)
+
+
+def _unconditional(pin: _Pin, function: Node, outer: Node) -> bool:
+    """Whether every call of helper ``function`` runs ``pin`` (a ``with``
+    item) and, for a ``@contextmanager``, hands control back to the caller
+    inside it: the ``with`` is a direct statement of the body, nothing that
+    can skip it comes first, and the only ``yield`` is in its body."""
+    if pin.node.type != "with_item":
+        return False
+    statement = pin.node.parent
+    while statement is not None and statement.type != "with_statement":
+        statement = statement.parent
+    body = function.child_by_field_name("body")
+    if statement is None or body is None or statement.parent is None or statement.parent.id != body.id:
+        return False
+    for before in body.named_children:
+        if before.id == statement.id:
+            break
+        if before.type in _COMPOUND or before.type in ("return_statement", "raise_statement"):
+            return False
+        if any(n.type in ("yield", "await") and n.is_named for n in mock_stubs._walk(before)):
+            return False
+    yields = [
+        n for n in mock_stubs._walk(body)
+        if n.type == "yield" and n.is_named and python_override_values._function_of(n) is not None and python_override_values._function_of(n).id == function.id
+    ]
+    if outer.id != function.id:  # a @contextmanager
+        inner = statement.child_by_field_name("body")
+        return len(yields) == 1 and inner is not None and python_override_values._inside(yields[0], inner)
+    return not yields
+
+
+def _removed_value_helper(
+    pin: _Pin,
+    tests: dict[int, _Test],
+    treatment: bool,
+    repo_dir: str | None,
+    path: str | None,
+    root: Node,
+    source: str,
+) -> tuple[_Test, list[_Test]] | None:
+    """The module-level helper holding ``pin`` (a removed-value literal) and
+    the tests that call it, when every mention of the helper anywhere in the
+    checkout is a call inside one of this file's tests: each of them runs the
+    removed value, so they go, and the helper, called by nothing left, goes
+    with them. ``None`` leaves the pin (and the refusal) as it was."""
+    if repo_dir is None or path is None or pin.value is None or pin.value is treatment:  # identity: bools
+        return None
+    function = pin.call.parent
+    while function is not None and function.type != "function_definition":
+        if function.type == "class_definition":
+            return None
+        function = function.parent
+    if function is None or function.id in tests:
+        return None
+    outer = function.parent if function.parent is not None and function.parent.type == "decorated_definition" else function
+    if outer.parent is None or outer.parent.type != "module":
+        return None
+    for decorator in (c for c in outer.children if c.type == "decorator"):
+        inner = [c for c in decorator.named_children if c.type != "comment"]
+        if len(inner) != 1 or "".join(_text(inner[0]).split()) not in _HELPER_DECORATORS:
+            return None
+    name = _text(function.child_by_field_name("name"))
+    if not name or not _unconditional(pin, function, outer):
+        return None
+    uses = [
+        n for n in mock_stubs._walk(root)
+        if n.type == "identifier" and _text(n) == name and not outer.start_byte <= n.start_byte < outer.end_byte
+    ]
+    callers: dict[int, _Test] = {}
+    for use in uses:
+        call = use.parent
+        if call is None or call.type != "call" or call.child_by_field_name("function") is None or call.child_by_field_name("function").id != use.id:
+            return None
+        test = _test_owning(use, tests)
+        if test is None:
+            return None
+        callers[test.outer.id] = test
+    word = re.compile(rf"(?<![\w]){re.escape(name)}(?![\w])")
+    # A string naming it in this file (``__all__``, a patch target) is a use
+    # this cannot follow; the calls are the only mentions allowed.
+    if not callers or _mentions(source, name, word, (outer.start_byte, outer.end_byte)) != len(uses):
+        return None
+    if _spelled_elsewhere(repo_dir, name, path, (0, len(source.encode("utf-8")))):
+        return None
+    # A module left with no test fails a runner told to run it by name.
+    if len(callers) == len({t.outer.id for t in tests.values()}) and _module_named_elsewhere(repo_dir, path):
+        return None
+    return _Test(function, name, outer), list(callers.values())
 
 
 def resolve(
@@ -340,24 +703,36 @@ def resolve(
     loose: list[_Pin] = []
     for call in calls:
         node = _decorator_of(call) or _with_item_of(call)
-        if node is None:
-            continue
         test = _test_owning(call, tests)
+        if node is None:
+            # A pin held as a value inside a test (a row of contexts it
+            # enters later) can still take the test with it.
+            if test is not None:
+                value = _value(call)
+                test.pins.append(_Pin(call, call, value, _values(call, test, root)))
+            continue
         if test is None or (
             node.type == "decorator" and node.parent is not None and node.parent.id != test.outer.id
         ):
             loose.append(_Pin(node, call, _value(call)))
             continue
-        test.pins.append(_Pin(node, call, _value(call)))
+        test.pins.append(_Pin(node, call, _value(call), _values(call, test, root)))
 
     # Each kept-value edit beside the line it is reported as.
     stubs: list[tuple[tuple[int, int, bytes], Removal]] = []
     deleted: list[_Test] = []
     for test in tests.values():
-        if not test.pins or any(pin.value is None for pin in test.pins):
+        if not test.pins or any(pin.values is None for pin in test.pins):
             continue
-        if any(pin.value is not treatment for pin in test.pins):  # identity: bools
-            deleted.append(test)
+        # A pin that can hand the removed value (a literal, or a row of a
+        # loop or a parametrization) runs the branch that goes. Rows of a
+        # parametrization are tests of their own: only those go when they can.
+        if any((not treatment) in pin.values for pin in test.pins):
+            rows = _kept_rows(test, treatment, root, data)
+            if rows is None:
+                deleted.append(test)
+            else:
+                stubs += rows
             continue
         kept = [_kept_edit(pin, data) for pin in test.pins]
         if any(edit is None for edit in kept) or python_patches._overlap(kept):
@@ -365,10 +740,26 @@ def resolve(
         stubs += [(edit, Removal(STUB, " ".join(_text(pin.node).split()))) for edit, pin in zip(kept, test.pins)]
     # A class pinned to the removed value runs every test in it on that value,
     # so it goes whole, its tests with it.
+    helpers: list[_Test] = []
+    dropped_class_pins: list[_Pin] = []
     for pin in loose:
-        whole = _removed_value_class(pin, calls, tests, treatment, repo_dir, path)
-        if whole is not None and not any(t.outer.id == whole.outer.id for t in deleted):
+        whole = _removed_value_class(pin, calls, tests, treatment, repo_dir, path, root, flag_key)
+        if isinstance(whole, _Partial):
+            for test in whole.drop:
+                if not any(t.outer.id == test.outer.id for t in deleted):
+                    deleted.append(test)
+            dropped_class_pins.append(whole.pin)
+        elif whole is not None and not any(t.outer.id == whole.outer.id for t in deleted):
             deleted.append(whole)
+        # A helper pinning the removed value takes every test that calls it,
+        # and goes with them.
+        found = _removed_value_helper(pin, tests, treatment, repo_dir, path, root, source)
+        if found is not None:
+            helper, callers = found
+            for test in (*callers, helper):
+                if not any(t.outer.id == test.outer.id for t in deleted):
+                    deleted.append(test)
+            helpers.append(helper)
     # A test inside another deleted test goes with it, and so does any edit
     # there: overlapping spans would cut the text twice.
     deleted = [
@@ -378,14 +769,18 @@ def resolve(
     gone = [(t.outer.start_byte, t.outer.end_byte) for t in deleted]
     stubs = [(e, r) for e, r in stubs if not any(a <= e[0] < b for a, b in gone)]
     for pin in loose:
-        if pin.value is not treatment or any(a <= pin.node.start_byte < b for a, b in gone):  # identity: bools
+        dropped = any(p is pin for p in dropped_class_pins)  # identity: pins of one list
+        if (pin.value is not treatment and not dropped) or any(a <= pin.node.start_byte < b for a, b in gone):  # identity: bools
             continue
         edit = _kept_edit(pin, data)
         if edit is None or python_patches._overlap([*(e for e, _ in stubs), edit]):
             continue
         stubs.append((edit, Removal(STUB, " ".join(_text(pin.node).split()))))
     edits = [edit for edit, _ in stubs]
-    removals = [Removal(TEST, t.name) for t in deleted] + [removal for _, removal in stubs]
+    removals = [
+        Removal(STUB, f"def {t.name}") if any(h.outer.id == t.outer.id for h in helpers) else Removal(TEST, t.name)
+        for t in deleted
+    ] + [removal for i, (_, removal) in enumerate(stubs) if not removal.text.startswith("the rows of ") or removal not in [r for _, r in stubs[:i]]]
     if not removals:
         return source, []
     result = source
@@ -454,6 +849,36 @@ def _delete_lines(source: str, start: int, end: int) -> str:
         data[before:start].count(b"\n"), data[end:after].count(b"\n")
     )
     return (data[:before] + b"\n" * gap + data[after:]).decode("utf-8")
+
+
+def _kept_rows(
+    test: _Test, treatment: bool, root: Node, data: bytes
+) -> list[tuple[tuple[int, int, bytes], Removal]] | None:
+    """The edits keeping the rows of ``test`` that pin the kept value, when
+    its only pin of the flag is a ``with`` handed a parameter whose
+    parametrization can drop the others; ``None`` deletes the test."""
+    if len(test.pins) != 1 or test.pins[0].node.type != "with_item":
+        return None
+    pin = test.pins[0]
+    rows = python_override_values.row_edits(_answer(pin.call), pin.call, test.node, root, data, not treatment)
+    kept = _kept_edit(pin, data)
+    if rows is None or kept is None or python_patches._overlap([*rows, kept]):
+        return None
+    # One row of the report for the rows, however many spans they took.
+    report = Removal(STUB, f"the rows of {test.name} passing {not treatment}")
+    return [*((edit, report) for edit in rows), (kept, Removal(STUB, " ".join(_text(pin.node).split())))]
+
+
+def _values(call: Node, test: _Test, root: Node) -> frozenset[bool] | None:
+    """Every value ``call`` (a pin in ``test``) can set. A decorator's
+    argument is evaluated where the test is defined, so only a literal is
+    read there."""
+    value = _value(call)
+    if value is not None:
+        return frozenset({value})
+    if _decorator_of(call) is not None:
+        return None
+    return python_override_values.values(_answer(call), call, test.node, root)
 
 
 def _owner(node: Node) -> str:

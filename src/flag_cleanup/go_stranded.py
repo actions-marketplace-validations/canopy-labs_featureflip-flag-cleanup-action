@@ -147,7 +147,7 @@ def _local_binders(root: Node) -> list[Node]:
     found: list[Node] = []
     for node in _walk(root):
         if node.type == "short_var_declaration":
-            found += [n for n in _names(node.child_by_field_name("left")) if not _redeclared(node, n)]
+            found += [n for n in _names(node.child_by_field_name("left")) if not go_scope.redeclared(node, n)]
         elif node.type == "var_spec" and _in_function(node):
             found += [n for n in node.children_by_field_name("name") if n.type == "identifier"]
         elif node.type in _HEADER_HOLDERS and any(c.type == ":=" for c in node.children):
@@ -168,29 +168,3 @@ def _in_function(node: Node) -> bool:
             return True
         parent = parent.parent
     return False
-
-
-def _redeclared(declaration: Node, name: Node) -> bool:
-    """Whether ``name`` in this ``:=`` assigns a variable already declared in
-    the same scope: an earlier statement of its block, or, at a function's top
-    level, a parameter or named result. Go then declares nothing by that name
-    here, and its uses belong to the earlier declaration. A ``select`` clause's
-    receive variable and a type switch's alias count as declared in the
-    clause's own block."""
-    block = go_scope.block_of(declaration)
-    if block is None or block.type != "statement_list":
-        return False
-    text = _text(name)
-    if text in go_scope.clause_names(block):
-        return True
-    earlier = [
-        node
-        for statement in block.named_children
-        if statement.end_byte <= declaration.start_byte
-        for node, _ in go_scope._statement_sites(statement)
-    ]
-    body = block.parent
-    function = body.parent if body is not None and body.type == "block" else None
-    if function is not None and function.type in _FUNCTIONS and function.child_by_field_name("body") == body:
-        earlier += [node for node, _ in go_scope._parameter_sites(function)]
-    return any(_text(node) == text for node in earlier)

@@ -69,12 +69,15 @@ from flag_cleanup.github_ops import GitHubApi, GitHubEnv, flag_key_from_branch
 from flag_cleanup.pr_event import PullRequestComment, commented_pull_request
 from flag_cleanup.run_context import github_env_from
 from flag_cleanup.residue import Residue
+from flag_cleanup.removed_state_tests import REMOVED_STATE_MIXED_TEST, REMOVED_STATE_TEST
 from flag_cleanup.discarded_calls import DISCARDED_CALL, HOISTED_CALL
 from flag_cleanup.inert_calls import DECLARED_CALL, HOOK_CALL, HOOK_CALL_KEPT
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
-from flag_cleanup.mock_stubs import INERT_OVERRIDE
-from flag_cleanup.ts_tests import REMOVED_DEFAULT, RENAMED_TEST, STALE_TITLE, VACUOUS_ASSERTION
+from flag_cleanup.mock_stubs import INERT_OVERRIDE, PINNED_STUB
+from flag_cleanup.ts_tests import (
+    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_TITLE, VACUOUS_ASSERTION,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -925,12 +928,16 @@ def _dry_run_caveats(
     reworded_comments = sum(1 for _, kind, _ in bindings if kind == comment_sentences.REWORDED_KIND)
     renamed_tests = sum(1 for _, kind, _ in bindings if kind == RENAMED_TEST)
     scaffolding = sum(1 for _, kind, _ in bindings if kind in (VACUOUS_ASSERTION, STALE_TITLE))
+    identical_tests = sum(1 for _, kind, _ in bindings if kind == IDENTICAL_TEST)
     removed_defaults = sum(1 for _, kind, _ in bindings if kind == REMOVED_DEFAULT)
+    off_branch = sum(1 for _, kind, _ in bindings if kind == OFF_BRANCH_TEST)
     inert_overrides = sum(1 for _, kind, _ in bindings if kind == INERT_OVERRIDE)
     changed_ctor = sum(1 for _, kind, _ in bindings if kind == "changed constructor")
     unread_locals = sum(1 for _, kind, _ in bindings if kind == "unread local")
     kept_locals = sum(1 for _, kind, _ in bindings if kind == "kept argument local")
     failing = sum(1 for _, kind, _ in bindings if kind == "failing assertion")
+    removed_state = sum(1 for _, kind, _ in bindings if kind == REMOVED_STATE_TEST)
+    removed_state_mixed = sum(1 for _, kind, _ in bindings if kind == REMOVED_STATE_MIXED_TEST)
     declared_loads = sum(1 for _, kind, _ in bindings if kind == DECLARED_LOAD)
     declared_calls = sum(1 for _, kind, _ in bindings if kind == DECLARED_CALL)
     hook_calls = sum(1 for _, kind, _ in bindings if kind == HOOK_CALL)
@@ -963,11 +970,15 @@ def _dry_run_caveats(
         - removed_ctor - removed_members - changed_ctor - kept_locals - unread_locals - removed_comments - reworded_comments
         - deleted_branch_comments
         - failing
+        - removed_state
+        - removed_state_mixed
         - state_comments
         - call_site
         - renamed_tests
         - scaffolding
+        - identical_tests
         - removed_defaults
+        - off_branch
         - inert_overrides
         - declared_loads
         - declared_calls
@@ -1009,6 +1020,8 @@ def _dry_run_caveats(
         )
     if scaffolding:
         notes.append(f"{scaffolding} kept test line(s) may still describe the removed branch (reported)")
+    if identical_tests:
+        notes.append(f"{identical_tests} pair(s) of kept tests would be left identical (reported)")
     if providers:
         notes.append(f"{providers} Featureflip test provider(s) would be unwrapped")
     if kept_hooks:
@@ -1031,10 +1044,21 @@ def _dry_run_caveats(
             "the flag's default is the branch being removed, so tests that never "
             "set it would run the kept branch; run the test suite"
         )
+    if off_branch:
+        notes.append(
+            f"{off_branch} kept test(s) say they test the removed branch and may fail (reported)"
+        )
     if cleaned:
         notes.append(f"{cleaned} stranded import(s)/local(s) would be cleaned up")
     if failing:
         notes.append(f"{failing} assertion(s) would only fail, and are left for review")
+    if removed_state:
+        notes.append(f"{removed_state} test(s) asserting only the removed branch would be deleted")
+    if removed_state_mixed:
+        notes.append(
+            f"{removed_state_mixed} test(s) asserting other things too, but run only in the removed "
+            "branch, would be deleted"
+        )
     if dropped:
         notes.append(f"{dropped} unused parameter(s) would be removed")
     if removed_ctor:
@@ -1133,6 +1157,8 @@ def _dry_run_caveats(
     removed_tests = sum(1 for _, kind, _ in test_doubles if kind in ("test", "setter test"))
     sibling_tests = sum(1 for _, kind, _ in test_doubles if kind == "sibling test")
     pinned = sum(1 for _, kind, _ in test_doubles if kind == "pinned parameter")
+    pinned_stubs = sum(1 for _, kind, _ in test_doubles if kind == PINNED_STUB)
+    residue = pr_content.without_pinned(residue, test_doubles)
     phases = sum(1 for _, kind, _ in test_doubles if kind == "test phase")
     flag_value = sum(1 for _, kind, _ in test_doubles if kind == FLAG_VALUE_ASSERTION)
     false_titles = sum(1 for _, kind, _ in test_doubles if kind == "false title")
@@ -1144,6 +1170,12 @@ def _dry_run_caveats(
     folded = sum(1 for _, kind, _ in test_doubles if kind == "folded into a sibling")
     rows = sum(1 for _, kind, _ in test_doubles if kind == "test rows")
     rebuilt = sum(1 for _, kind, _ in test_doubles if kind == "rebuilt with the kept value")
+    unset_default = sum(1 for _, kind, _ in test_doubles if kind == "unset default")
+    if unset_default:
+        notes.append(
+            f"{unset_default} test package(s) may build the in-memory flag store without setting the flag, "
+            "and read its `false`, the removed value: their tests may fail (reported, not changed)"
+        )
     if facts:
         notes.append(f"{facts} [Theory] test(s) left with one row would become [Fact]s")
     if renamed_methods:
@@ -1171,13 +1203,16 @@ def _dry_run_caveats(
         )
     if pinned:
         notes.append(f"{pinned} test helper parameter(s) would be removed")
+    if pinned_stubs:
+        notes.append(f"{pinned_stubs} stub(s) of the read would be kept answering the kept value, since a read survives")
     if phases:
         notes.append(f"{phases} part(s) of tests run with a fake at the removed value would be deleted")
     if flag_value:
         notes.append(f"{flag_value} assertion(s) of the flag's own value would be deleted")
     mock_lines = (
-        len(test_doubles) - removed_tests - sibling_tests - pinned - phases - flag_value
+        len(test_doubles) - removed_tests - sibling_tests - pinned - pinned_stubs - phases - flag_value
         - false_titles - facts - renamed_methods - renamed_for_gate - gate_named - duplicates - folded - rows - rebuilt
+        - unset_default
     )
     if mock_lines:
         notes.append(

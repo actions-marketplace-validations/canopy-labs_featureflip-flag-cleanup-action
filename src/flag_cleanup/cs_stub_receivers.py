@@ -24,7 +24,11 @@ The receiver's type is read from:
   declaration in the file writes (a field, property, local or parameter);
   ``var x = Substitute.For<T>()``, ``var f = A.Fake<T>()`` and
   ``var m = new Mock<T>()`` read the same; FakeItEasy's ``A.CallTo(() => f.…)``
-  is typed by its captured fake ``f``.
+  is typed by its captured fake ``f``;
+* a lambda's one parameter, handed to a method of the checkout declared only as
+  ``M<TService>(Action<TService> …)`` (``factory.SubstituteService<T>(f => …)``):
+  the call's type argument, when every binding of the name in the file is such
+  a lambda.
 """
 
 from __future__ import annotations
@@ -148,7 +152,8 @@ def _split_bases(text: str) -> list[str]:
         else:
             current += ch
     parts.append(current)
-    return [p.strip() for p in parts if p.strip()]
+    # A primary constructor hands its base arguments: `: BaseJob(logger)`.
+    return [re.sub(r"\s*\(.*\)\s*$", "", p, flags=re.S).strip() for p in parts if p.strip()]
 
 
 def with_bases(source: str, repo_dir: str, depth: int = 3) -> str:
@@ -178,9 +183,13 @@ def with_bases(source: str, repo_dir: str, depth: int = 3) -> str:
     return "\n".join(texts)
 
 
-def receiver_type(statement: str, accessors: tuple[str, ...], source: str) -> str | None:
+def receiver_type(
+    statement: str, accessors: tuple[str, ...], source: str, repo_dir: str | None = None
+) -> str | None:
     """The simple type of the receiver a stub or verification statement reads one of
-    ``accessors`` on, from the test file's own text, or None when it cannot be told."""
+    ``accessors`` on, from the test file's own text, or None when it cannot be told.
+    With ``repo_dir``, a lambda parameter handed a substitute by a method of the
+    checkout is typed too (:func:`_lambda_parameter_type`)."""
     names = "|".join(re.escape(a) for a in sorted(accessors, key=len, reverse=True))
     flat = re.sub(r"\s+", " ", statement)
     # Moq: `mock.Setup(f => f.IsEnabled(…))`, `mock.Verify(…)`: the mock's `Mock<T>`.
@@ -209,8 +218,116 @@ def receiver_type(statement: str, accessors: tuple[str, ...], source: str) -> st
     if name is None:
         return None
     declared = _declared_type(name.group(1), source)
+    if declared is None and repo_dir is not None and not chain.startswith("this"):
+        declared = _lambda_parameter_type(name.group(1), source, repo_dir)
     return _simple(declared) if declared is not None else None
 
+
+def _lambda_parameter_type(name: str, source: str, repo_dir: str) -> str | None:
+    """The type of ``name`` when it is a lambda's one parameter, inferred from
+    the call it is handed to: ``x.SubstituteService<T>(name => …)``, where every
+    declaration of ``SubstituteService`` in the checkout is
+    ``SubstituteService<TService>(Action<TService> …)``, binds ``name`` to
+    ``T``. Taken only when every binding of ``name`` in the file is such a
+    lambda with the same ``T`` and nothing else declares the name; otherwise
+    None."""
+    spelled = re.escape(name)
+    typed = re.compile(
+        rf"(?<![\w])(?P<method>[A-Za-z_]\w*)\s*<\s*(?P<type>{_TYPE})\s*>\s*\(\s*"
+        rf"(?:\(\s*{spelled}\s*\)|{spelled})\s*=>"
+    )
+    found = list(typed.finditer(source))
+    # Every lambda binder of the name: `name =>`, `(name) =>`, or one of a
+    # parenthesised list `(a, name) =>`.
+    binders = re.findall(
+        rf"(?<![\w.]){spelled}\s*\)?\s*=>|\([^()]*(?<![\w.]){spelled}\s*,[^()]*\)\s*=>"
+        rf"|,\s*{spelled}\s*\)\s*=>",
+        source,
+    )
+    if not found or len(binders) != len(found):
+        return None
+    # Any other binding of the name types nothing: a `var` or deconstruction,
+    # a `foreach`, a pattern, an `out`, a `catch`, a `from` clause.
+    other = re.search(
+        rf"\b(?:var|out|in|from|let|into)\s+(?:[\w.<>,?\[\]]+\s+)?{spelled}\b"
+        rf"|\b(?:is|case|catch\s*\()\s*[^;{{}}]*?(?<![\w.]){spelled}\s*[);:]|[(,]\s*{spelled}\s*[,)]\s*=(?!>)",
+        source,
+    )
+    if other is not None:
+        return None
+    types = {re.sub(r"\s+", "", m.group("type")) for m in found}
+    methods = {m.group("method") for m in found}
+    if len({_simple(t) + "|" + str(_type_argument(t)) for t in types}) != 1:
+        return None
+    if not all(_hands_its_type_argument(method, repo_dir) for method in methods):
+        return None
+    return sorted(types)[0]
+
+
+def _hands_its_type_argument(method: str, repo_dir: str) -> bool:
+    """Whether the checkout declares ``method``, and only as
+    ``method<T>(Action<T> name)``: its one lambda argument takes a ``T``. Every
+    ``.cs`` file spelling the name is parsed; one that does not parse cleanly,
+    or cannot be read, may declare it otherwise."""
+    memo = source_index.run_memo("cs_stub_receivers.hands_type_argument")
+    key = (source_index.checkout_root(repo_dir), method)
+    if memo is not None and key in memo:
+        return memo[key]
+    from flag_cleanup import syntax
+
+    spelled = re.compile(rf"\b{re.escape(method)}\b")
+    declared = 0
+    result = True
+    for file in source_index.files(repo_dir, (".cs",), with_ignored=True):
+        try:
+            data = Path(file.path).read_bytes()
+        except OSError:
+            result = False
+            break
+        if not spelled.search(data.decode("utf-8", "replace")):
+            continue
+        root = syntax._parser("csharp").parse(data).root_node
+        if root.has_error:
+            result = False
+            break
+        stack = [root]
+        while stack and result:
+            node = stack.pop()
+            stack.extend(node.children)
+            if node.type not in ("method_declaration", "local_function_statement", "delegate_declaration"):
+                continue
+            name = node.child_by_field_name("name")
+            if name is None or name.text.decode("utf-8", "replace") != method:
+                continue
+            declared += 1
+            result = _shaped(node)
+        if not result:
+            break
+    result = result and declared > 0
+    if memo is not None:
+        memo[key] = result
+    return result
+
+
+def _shaped(declaration) -> bool:
+    """``M<T>(Action<T> name)``, read off the declaration's nodes."""
+    if declaration.type == "delegate_declaration":
+        return False
+    type_parameters = declaration.child_by_field_name("type_parameters")
+    parameters = declaration.child_by_field_name("parameters")
+    if type_parameters is None or parameters is None:
+        return False
+    names = [c for c in type_parameters.named_children if c.type == "type_parameter"]
+    given = [c for c in parameters.named_children if c.type == "parameter"]
+    if len(names) != 1 or len(given) != 1 or len(parameters.named_children) != 1:
+        return False
+    if any(c.type in ("modifier", "attribute_list") for c in given[0].named_children):
+        return False
+    written = given[0].child_by_field_name("type")
+    if written is None:
+        return False
+    t = re.escape(names[0].text.decode("utf-8", "replace").strip())
+    return re.fullmatch(rf"(?:global::)?(?:System\.)?Action<{t}>", re.sub(r"\s+", "", written.text.decode("utf-8", "replace"))) is not None
 
 def _declared_type(name: str, source: str) -> str | None:
     """The type the file's one declaration of ``name`` writes, or None (none, more than

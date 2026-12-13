@@ -1888,15 +1888,21 @@ def _no_repeats(pairs: list[tuple[str, object]]) -> dict:
 def _extended(config: Path, name: str, stop: Path) -> Path:
     """The config file ``config``'s ``extends`` entry ``name`` names.
 
-    Only a relative path is followed, as the compiler reads it: from
-    ``config``'s directory, with ``.json`` added when the name as written is
-    not a file and does not end in it. Anything else is a package, which lives
-    in a ``node_modules`` the checkout does not hold, or an absolute path; both
-    raise :class:`_Unknown`, as does a file that is missing or outside the
-    checkout.
+    A relative path is followed as the compiler reads it: from ``config``'s
+    directory, with ``.json`` added when the name as written is not a file
+    and does not end in it. A package is followed when it is a workspace
+    package of the checkout that the package manager surely links for
+    ``config`` (:func:`_workspace_extended`). Any other package lives in a
+    ``node_modules`` the checkout does not hold (read from it only while
+    :func:`names_package` asks: :func:`_package_extended`), and an absolute
+    path is not followed; both raise :class:`_Unknown`, as does a file that
+    is missing or outside the checkout.
     """
     spec = name.replace("\\", "/")
     if not spec.startswith(("./", "../")):
+        found = _workspace_extended(config, spec, stop)
+        if found is not None:
+            return found
         if _PACKAGE_EXTENDS.get():
             return _package_extended(config, spec, stop)
         raise _Unknown(name)
@@ -1922,13 +1928,7 @@ def _package_extended(config: Path, spec: str, stop: Path) -> Path:
     ``tsconfig`` field and reads its ``tsconfig.json``. Raises
     :class:`_Unknown` when the package is not installed, cannot be read, or
     lands outside the checkout: a checkout with no install holds."""
-    parts = spec.split("/")
-    if not spec or spec.startswith(("/", "#")) or ":" in spec or any(p in ("", ".", "..") for p in parts):
-        raise _Unknown(spec)
-    count = 2 if spec.startswith("@") else 1
-    if len(parts) < count:
-        raise _Unknown(spec)
-    package, subpath = "/".join(parts[:count]), "/".join(parts[count:])
+    package, subpath = _extends_package(spec)
     directory = config.parent.resolve()
     while True:
         home = directory / "node_modules" / package
@@ -1941,9 +1941,75 @@ def _package_extended(config: Path, spec: str, stop: Path) -> Path:
         manifest = json.loads((home / "package.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         raise _Unknown(spec) from None
+    return _config_in_package(home, manifest, subpath, spec, stop)
+
+
+def _extends_package(spec: str) -> tuple[str, str]:
+    """``(package, subpath)`` of an ``extends`` naming a package
+    (``("@a/b", "c/d.json")`` for ``@a/b/c/d.json``); raises
+    :class:`_Unknown` for anything that cannot be one."""
+    parts = spec.split("/")
+    if not spec or spec.startswith(("/", "#")) or ":" in spec or any(p in ("", ".", "..") for p in parts):
+        raise _Unknown(spec)
+    count = 2 if spec.startswith("@") else 1
+    if len(parts) < count:
+        raise _Unknown(spec)
+    return "/".join(parts[:count]), "/".join(parts[count:])
+
+
+def _workspace_extended(config: Path, spec: str, stop: Path) -> Path | None:
+    """The config file an ``extends`` of a workspace package of the checkout
+    names (``"lago-configs/tsconfig"``, ``"@acme/tsconfig/base.json"``), read
+    as the compiler reads the linked package: at its real path, through its
+    ``exports`` as :func:`_config_in_package` reads them. None when the name
+    is no such package or the link is not certain
+    (:func:`flag_cleanup.ts_workspace.extended_package`); raises
+    :class:`_Unknown` when it is, but the file cannot be told."""
+    from flag_cleanup import ts_workspace
+
+    # Manifests, links and configs: the run writes none of them.
+    memo = source_index.run_memo("ts_workspace_extends")
+    key = (str(config), spec, stop)
+    if memo is not None and key in memo:
+        found = memo[key]
+        if isinstance(found, _Unknown):
+            raise found
+        return found
+    try:
+        package, subpath = _extends_package(spec)
+    except _Unknown:
+        found = None
+    else:
+        linked = ts_workspace.extended_package(config, package, stop)
+        try:
+            found = None if linked is None else _config_in_package(linked[0].resolve(), linked[1], subpath, spec, stop)
+        except _Unknown as error:
+            found = error
+    if memo is not None:
+        memo[key] = found
+    if isinstance(found, _Unknown):
+        raise found
+    return found
+
+
+def _config_in_package(home: Path, manifest: object, subpath: str, spec: str, stop: Path) -> Path:
+    """The config file ``subpath`` names in the package at ``home``, looked
+    up as the compiler does for an ``extends``: through ``exports`` when the
+    manifest has them (an exact key, or the one ``*`` pattern that fits, to a
+    string target; a conditions object or an array is not read), else the
+    subpath with ``.json`` added unless it ends in it (not read when the name
+    as written, or with ``.js``, is a file too, or when ``typesVersions`` may
+    map it). A package named alone reads its ``tsconfig.json`` when it has no
+    ``tsconfig`` field, no ``main`` but one naming that file, and no
+    ``index.js``/``.json``/``.node`` (which Node's ``require.resolve`` takes
+    first). Raises
+    :class:`_Unknown` for anything else, and for a file that is missing or
+    outside the package or the checkout."""
     if not isinstance(manifest, dict):
         raise _Unknown(spec)
     exports = manifest.get("exports")
+    if exports is None and "typesVersions" in manifest:
+        raise _Unknown(spec)  # the compiler maps the subpath through it first
     if exports is not None:
         if not isinstance(exports, dict) or not all(isinstance(k, str) and k.startswith(".") for k in exports):
             raise _Unknown(spec)
@@ -1962,15 +2028,32 @@ def _package_extended(config: Path, spec: str, stop: Path) -> Path:
         found = Path(os.path.normpath(home / target))
     elif subpath:
         found = Path(os.path.normpath(home / subpath))
-        if not found.is_file() and not subpath.endswith(".json"):
+        if not subpath.endswith(".json"):
+            # The compiler adds `.json`; Node's `require.resolve` (which
+            # `vite-tsconfig-paths` reads extends with) tries the name as
+            # written and with `.js` first. Both must land on one file.
+            if found.is_file() or found.with_name(f"{found.name}.js").is_file():
+                raise _Unknown(spec)
             found = found.with_name(f"{found.name}.json")
     else:
         if "tsconfig" in manifest:
             raise _Unknown(spec)
         found = home / "tsconfig.json"
+        # Node's `require.resolve` (tsconfck tries it first) loads the
+        # package's `main`, else its `index.js`/`.json`/`.node`.
+        main = manifest.get("main")
+        if main is not None and not (
+            isinstance(main, str) and Path(os.path.normpath(home / main)) == Path(os.path.normpath(found))
+        ):
+            raise _Unknown(spec)
+        if any((home / f"index{suffix}").is_file() for suffix in (".js", ".json", ".node")):
+            raise _Unknown(spec)
     if not found.is_file() or not found.resolve().is_relative_to(stop) or not found.resolve().is_relative_to(home.resolve()):
         raise _Unknown(spec)
-    return found
+    # The compiler reads an extended config at its real path, so a relative
+    # option in it (`paths`, `baseUrl`, `include`) is read from where the
+    # file is, not from the `node_modules` link to it.
+    return found.resolve()
 
 
 def _in_force(chain: list[tuple[Path, dict]], option: str, default: object) -> tuple[object, Path | None]:
@@ -2549,6 +2632,7 @@ class _AliasReader:
 def package_outside(
     reader_path: str, specifier: str, repo_dir: str, *, declared_only: bool = False,
     runner_scoped: bool = False, aliases_apply: bool = True, third_party: bool = False,
+    workspace: bool = False,
 ) -> bool:
     """Whether bare ``specifier``, which resolves to no file, names a package
     that cannot be a file of the checkout, so an ``export *`` from it supplies
@@ -2590,6 +2674,13 @@ def package_outside(
     ``pnpm-workspace.yaml`` spells it, no bundler config dedupes it, and the
     checkout shows no way of redirecting bare names (:func:`_redirect_signal`).
     Such a name resolves only to that install, never to the checkout's code.
+
+    ``workspace=True`` asks every question above but two: a ``package.json``
+    of the checkout named for it is allowed, and it need not be declared or
+    installed. True then means nothing but a package's own resolution can
+    give the name a meaning (no ``paths``, alias, Babel config, mapper or
+    linked override), so it loads that package of the checkout, or a copy
+    from the registry: the caller over-attributes it to the package's files.
     """
     if specifier.startswith("node:"):
         return True
@@ -2602,21 +2693,22 @@ def package_outside(
     if not _KEPT_ANSWERS:
         return _package_outside(
             reader_path, specifier, repo_dir, declared_only, _AliasReader(repo_dir), runner_scoped, aliases_apply,
-            third_party,
+            third_party, workspace,
         )
     store = _KEPT_ANSWERS[-1]
-    asked = (reader_path, specifier, declared_only, repo_dir, runner_scoped, aliases_apply, third_party)
+    asked = (reader_path, specifier, declared_only, repo_dir, runner_scoped, aliases_apply, third_party, workspace)
     if asked not in store:
         reader = store.setdefault(("aliases", repo_dir), _AliasReader(repo_dir))
         store[asked] = _package_outside(
-            reader_path, specifier, repo_dir, declared_only, reader, runner_scoped, aliases_apply, third_party
+            reader_path, specifier, repo_dir, declared_only, reader, runner_scoped, aliases_apply, third_party,
+            workspace,
         )
     return store[asked]
 
 
 def _package_outside(
     reader_path: str, specifier: str, repo_dir: str, declared_only: bool, aliases: _AliasReader,
-    runner_scoped: bool = False, aliases_apply: bool = True, third_party: bool = False,
+    runner_scoped: bool = False, aliases_apply: bool = True, third_party: bool = False, workspace: bool = False,
 ) -> bool:
     import json
 
@@ -2637,7 +2729,7 @@ def _package_outside(
     for data in manifests:
         if not isinstance(data, dict):
             return False
-        if data.get("name") == package:
+        if data.get("name") == package and not workspace:
             if third_party:
                 return False
             if alone is None:
@@ -2654,6 +2746,8 @@ def _package_outside(
 
     if aliases_apply and ts_constant_params._aliased_package(aliases, specifier, runner_scoped):
         return False
+    if workspace:
+        return True
     directory = Path(reader_path).resolve().parent
     installed = False
     declared = False
@@ -4347,7 +4441,7 @@ def _lines(source: str) -> list[tuple[int, int, str]]:
     return found
 
 
-def _esm_end(source: str, start: int) -> int:
+def _esm_end(source: str, start: int, doubtful: set[int] | None = None) -> int:
     """Where an MDX ESM block starting at ``start`` ends: at the first blank
     line reached with every bracket, string, template literal (``${}`` holes
     included) and block comment of the JavaScript so far closed; else at the
@@ -4355,7 +4449,10 @@ def _esm_end(source: str, start: int) -> int:
     still ESM, so a ``~~~`` or a fence line below it is no fence. A ``/``
     that is no comment and no provable division may open a regular expression
     (``/}/``), which this lexer does not read: the rest of the document is
-    then code, never a fence."""
+    then code, never a fence. Either way (a ``/`` in doubt, or the end
+    reached with something still open, such as an apostrophe in JSX text
+    read as a string), ``start`` goes into ``doubtful`` (when given): that
+    code may run on into prose."""
     stack: list[str] = []
     index = start
     length = len(source)
@@ -4396,6 +4493,8 @@ def _esm_end(source: str, start: int) -> int:
             index += 2
             continue
         if char == "/" and not _divides(source, index):
+            if doubtful is not None:
+                doubtful.add(start)
             return length  # maybe a regex literal: in doubt, the rest is code
         if char == "`":
             stack.append("`")
@@ -4412,10 +4511,12 @@ def _esm_end(source: str, start: int) -> int:
             if not following.strip():
                 return index + 1
         index += 1
+    if doubtful is not None:
+        doubtful.add(start)  # never closed: a string or bracket may have run into prose
     return length
 
 
-def _mdx_layout(source: str) -> list[tuple[int, int, str]]:
+def _mdx_layout(source: str, doubtful: set[int] | None = None) -> list[tuple[int, int, str]]:
     """An MDX document cut into ``(start, end, kind)`` regions, in one pass
     over its lines: ``"text"`` for the leading YAML frontmatter and each
     closed fenced code block (MDX prints them and never runs them),
@@ -4427,7 +4528,8 @@ def _mdx_layout(source: str) -> list[tuple[int, int, str]]:
     whose info string holds a backtick is no fence. Anything in doubt stays
     code or prose, never text: an unclosed fence or frontmatter is not text
     (CommonMark would run it to the end, and a mistake there would hide real
-    imports)."""
+    imports). ``doubtful`` (when given) collects the start of each ESM block
+    whose end :func:`_esm_end` could not find: it may hold prose."""
     lines = _lines(source)
     regions: list[tuple[int, int, str]] = []
     index = 0
@@ -4457,7 +4559,7 @@ def _mdx_layout(source: str) -> list[tuple[int, int, str]]:
                 index = closing + 1
                 continue
         if _MDX_ESM.match(text):
-            block_end = _esm_end(source, start)
+            block_end = _esm_end(source, start, doubtful)
             regions.append((start, block_end, "code"))
             while index < len(lines) and lines[index][0] < block_end:
                 index += 1

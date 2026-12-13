@@ -48,7 +48,7 @@ from pathlib import Path
 from tree_sitter import Node
 
 from flag_cleanup import cross_file_keys as xk
-from flag_cleanup import key_const, key_const_visibility, syntax
+from flag_cleanup import cs_mention_sinks, key_const, key_const_visibility, syntax
 
 _READ_CALLEES = frozenset({"BoolVariation", "GetBooleanValueAsync"})
 _AWAITED_ONLY = frozenset({"GetBooleanValueAsync"})
@@ -1542,11 +1542,70 @@ def references(
     accessors: frozenset[str],
     repo_dir: str,
 ) -> tuple[list[xk.KeyReference], list[xk.Refusal]]:
+    """The proven reads in ``path`` and its refusals. A file with any refusal
+    folds nothing."""
+    reads, refused, _, _ = _references(path, source, declarations, accessors, repo_dir)
+    if refused:
+        return [], refused
+    return reads, refused
+
+
+def reads_beside_mentions(
+    path: str,
+    source: str,
+    declarations: tuple[xk.KeyDeclaration, ...],
+    accessors: frozenset[str],
+    repo_dir: str,
+) -> tuple[list[xk.KeyReference], list[xk.Refusal]]:
+    """:func:`references` with the mentions set aside whose value cannot reach
+    a flag read (:mod:`flag_cleanup.cs_mention_sinks`: a logger argument, a
+    thrown exception's, ``nameof``, a ``case`` label, an attribute argument):
+    what a reader whose mentions stay (the declaration is kept) still reads.
+    Only a ``const`` is ever a declaration here, so such a mention in a branch
+    the fold keeps (the key logged beside a guard's early return) keeps
+    resolving to the kept declaration. Any other mention (handed to a helper,
+    held in a local, computed with) may carry the key to a read the run does
+    not fold, and refuses as before."""
+    reads, refused, _, aside = _references(path, source, declarations, accessors, repo_dir)
+    refused = [r for r in refused if not any(r is a for a in aside)]  # identity: the refusal objects _references built
+    if refused:
+        return [], refused
+    return reads, refused
+
+
+def held_reads(
+    path: str,
+    source: str,
+    declarations: tuple[xk.KeyDeclaration, ...],
+    accessors: frozenset[str],
+    repo_dir: str,
+) -> list[xk.Refusal]:
+    """A :data:`~flag_cleanup.cross_file_keys.HELD_READ` row at each read
+    :func:`references` proves in ``path`` but does not hand on, because a
+    refusal in the same file keeps it from folding anything."""
+    _, refused, sites, _ = _references(path, source, declarations, accessors, repo_dir)
+    return sites if refused else []
+
+
+def _references(
+    path: str,
+    source: str,
+    declarations: tuple[xk.KeyDeclaration, ...],
+    accessors: frozenset[str],
+    repo_dir: str,
+) -> tuple[list[xk.KeyReference], list[xk.Refusal], list[xk.Refusal], list[xk.Refusal]]:
+    """Every proven read in ``path``, every refusal, a
+    :data:`~flag_cleanup.cross_file_keys.HELD_READ` row at each proven read
+    (the reads are kept even where a refusal stands beside them), and the
+    ``not-a-read`` refusals at a mention :func:`cs_mention_sinks.is_sink`
+    sets aside."""
     root = syntax._parse(source, "csharp")
     reader = _Reader(root, path, repo_dir)
     comments = [n for n in _walk(root) if n.type == "comment"]
     reads: list[xk.KeyReference] = []
     refused: list[xk.Refusal] = []
+    sites: list[xk.Refusal] = []
+    aside: list[xk.Refusal] = []
     for decl in declarations:
         if decl.owner is None:
             continue
@@ -1567,10 +1626,13 @@ def references(
             if isinstance(verdict, xk.KeyReference):
                 reads.append(replace(verdict, path=path))
                 proven.add(_text(access))
+                sites.append(xk.refusal(path, node, xk.HELD_READ, source))
             else:
                 refusal = xk.refusal(path, node, verdict, source)
                 if verdict == xk.NOT_A_READ:
                     refusal = replace(refusal, described=_described_call(access, decl, accessors))
+                    if cs_mention_sinks.is_sink(node, repo_dir, accessors):
+                        aside.append(refusal)
                 refused.append(refusal)
         # The reader rules match by TEXT across the whole file, not per scope:
         # a skipped read spelled like a proven one would be folded with it.
@@ -1583,9 +1645,7 @@ def references(
             for match in _CREF.finditer(_text(comment)):
                 if match.group(1).rsplit(".", 1)[-1] == decl.name:
                     refused.append(xk.refusal(path, comment, xk.NOT_A_READ, source))
-    if refused:
-        return [], refused
-    return reads, refused
+    return reads, refused, sites, aside
 
 
 def enum_dynamic_uses(
@@ -1847,6 +1907,9 @@ xk.register(
         language_family=frozenset({"csharp"}),
         declarations=declarations,
         references=references,
+        reads_beside_mentions=reads_beside_mentions,
+        judges_kept_mentions=True,
+        held_reads=held_reads,
         declared_names=declared_names,
         declared_classifiers=declared_classifiers,
         reaches=frozenset({"dotnet_guest"}),

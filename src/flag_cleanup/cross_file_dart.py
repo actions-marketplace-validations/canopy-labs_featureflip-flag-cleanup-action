@@ -144,7 +144,13 @@ def _enum_entries(
         if name is None or body is None:
             continue
         owner = _text(name)
-        holding = [c for c in body.named_children if c.type == "enum_constant" and key.search(_text(c))]
+        holding = [
+            c
+            for c in body.named_children
+            if c.type == "enum_constant"
+            and key.search(_text(c))
+            and (_held_past_name(c, key) or _key_positions_open())
+        ]
         if not holding:
             continue
         top = enum.parent is not None and enum.parent.type == "program"
@@ -170,6 +176,139 @@ def _enum_entries(
             found.append(decl)
             refused.extend(_in_file_entry_mentions(path, source, program, decl, constant))
     return found, refused
+
+
+def _held_past_name(constant: Node, key: re.Pattern[str]) -> bool:
+    """Whether ``key`` occurs in ``constant`` anywhere but its name.
+
+    An entry that spells the key only as its NAME holds no string: it can
+    carry the key only through that name (``.name``, ``toString()``, or the
+    entry handed whole to an accessor that names it), which
+    :func:`_key_positions_open` judges for the whole checkout.
+    """
+    name = constant.child_by_field_name("name")
+    if name is None:
+        return True
+    data = constant.text
+    start = name.start_byte - constant.start_byte
+    end = name.end_byte - constant.start_byte
+    rest = data[:start] + b" " + data[end:]
+    return key.search(rest.decode("utf-8", "replace")) is not None
+
+
+def _key_positions_open() -> bool:
+    """Whether anything but a plain string literal may reach a read's key
+    position anywhere in the checkout, so an enum entry NAMED like the key
+    could be what a read passes.
+
+    A whitelist over every Dart file the checkout lists (ignored ones too:
+    generated code runs) that spells a read callee: ``boolVariation`` or one
+    of the run's accessors. Each identifier spelled like one must be a
+    declaration's name, a ``show``/``hide`` name, a named argument's label, or
+    the callee of a call whose key argument (the first positional one, or the
+    accessor's configured index) is a single string literal with no
+    interpolation. Anything else answers yes: a variable or computed key, a
+    tear-off, a symbol literal, a key passed by name, a property-keyed
+    accessor, a file that does not parse, any file naming ``dart:mirrors``.
+    Outside :func:`xk.resolve` nothing says which accessors the run has, and
+    the answer is yes.
+    """
+    context = xk.RESOLVING.get()
+    if context is None:
+        return True
+    from flag_cleanup import rule_synthesis
+
+    repo_dir, accessors = context
+    memo = source_index.transform_memo("dart_key_positions_open")
+    if memo is not None and context in memo:
+        return memo[context]
+    positions = rule_synthesis.positions_of(accessors)
+    slots: dict[str, int | str] = {name: 0 for name in _READ_CALLEES}
+    for accessor in accessors:
+        name = rule_synthesis.plain_name(accessor).lstrip("!")
+        slots[name] = positions.get(name, 0)
+    answer = _any_open_use(repo_dir, slots)
+    if memo is not None:
+        memo[context] = answer
+    return answer
+
+
+def _any_open_use(repo_dir: str, slots: dict[str, int | str]) -> bool:
+    if any(isinstance(slot, str) for slot in slots.values()):
+        return True  # `check{flag}`: the key is a property of an argument
+    spelled = re.compile(r"(?<![\w$])(?:" + "|".join(re.escape(n) for n in sorted(slots)) + r")(?![\w$])")
+    for listed in source_index.files(repo_dir, {".dart"}, with_ignored=True):
+        try:
+            data = listed.path.read_bytes()
+        except OSError:
+            return True
+        text = data.decode("utf-8", "replace")
+        if "dart:mirrors" in text:
+            return True  # `invoke(Symbol(name), …)` reaches a callee without spelling it
+        if not spelled.search(text):
+            continue
+        program = dart_namespace.parse(data)
+        if program.has_error:
+            return True
+        for node in xk.walk(program):
+            if node.type == "identifier" and _text(node) in slots and not _closed_use(node, slots[_text(node)]):
+                return True
+    return False
+
+
+#: Signatures whose identifier child is the declared name (a return type is a
+#: ``type_identifier``): declaring a read callee hands it nothing.
+_SIGNATURES = frozenset({"function_signature", "getter_signature", "setter_signature"})
+
+
+def _closed_use(node: Node, slot: int) -> bool:
+    """Whether the identifier ``node``, spelled like a read callee, is a
+    declaration's or parameter's name, an import combinator's or label's name, or the callee
+    of a call whose key argument at ``slot`` is a plain string literal."""
+    parent = node.parent
+    if parent is None:
+        return False
+    if parent.type in _SIGNATURES or parent.type in ("combinator", "label"):
+        return True
+    if parent.type == "formal_parameter" and parent.named_children[-1].id == node.id:
+        return True  # a parameter's name: what a call of it passes is judged at the call
+    holder = node
+    if parent.type in ("unconditional_assignable_selector", "conditional_assignable_selector"):
+        holder = parent
+        if holder.parent is not None and holder.parent.type == "selector":
+            holder = holder.parent
+    elif parent.type == "cascade_selector":
+        holder = parent
+    following = holder.next_named_sibling
+    while following is not None and following.type in _COMMENTS:
+        following = following.next_named_sibling
+    if following is None:
+        return False
+    if holder.type == "cascade_selector":
+        part = following if following.type == "argument_part" else None
+    elif following.type == "selector":
+        first = following.named_children[0] if following.named_children else None
+        part = first if first is not None and first.type == "argument_part" else None
+    else:
+        part = None
+    arguments = None if part is None else next((c for c in part.named_children if c.type == "arguments"), None)
+    return arguments is not None and _literal_key(arguments, slot)
+
+
+def _literal_key(arguments: Node, slot: int) -> bool:
+    """Whether the positional argument at ``slot`` is one string literal with no interpolation."""
+    listed = [c for c in arguments.named_children if c.type not in _COMMENTS]
+    if any(c.type not in ("argument", "named_argument") for c in listed):
+        return False
+    if slot > 0 and any(c.type == "named_argument" for c in listed):
+        return False  # which index a named argument takes is not this pass's to say
+    positional = [c for c in listed if c.type == "argument"]
+    if len(positional) <= slot:
+        return False
+    value = [c for c in positional[slot].named_children if c.type not in _COMMENTS]
+    if len(value) != 1 or value[0].type != "string_literal":
+        return False
+    return not any(n.type in ("template_substitution", "identifier_dollar_escaped") for n in xk.walk(value[0]))
 
 
 def _entry_arguments(constant: Node) -> list[tuple[int | str, Node | None]] | None:

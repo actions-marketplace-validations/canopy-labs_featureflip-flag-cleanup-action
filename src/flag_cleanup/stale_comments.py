@@ -599,12 +599,16 @@ _KEYWORDS = frozenset(
 _IDENTIFIER = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
 
 
-def removed_names(before: str, after: str, root: Node) -> frozenset[str]:
+def removed_names(before: str, after: str, root: Node, before_root: Node | None = None) -> frozenset[str]:
     """Identifiers on the lines the run changed that appear nowhere in the
     code of ``after`` (parsed as ``root``; its comments do not count) and at
     least twice in ``before``: a local bound to the read (``seatCapFlagOn``),
     read and then inlined away. A comment naming one describes what the flag
-    decided."""
+    decided.
+
+    With ``before_root`` (``before`` parsed), only an identifier of
+    ``before``'s CODE counts, and only one with a lowercase letter: the words
+    of a deleted comment (``TODO``, ``API``, "summary") name nothing."""
     matcher = difflib.SequenceMatcher(
         None, before.split("\n"), after.split("\n"), autojunk=False
     )
@@ -621,10 +625,19 @@ def removed_names(before: str, after: str, root: Node) -> frozenset[str]:
         for _type, text in _code_tokens(root)
         for name in _IDENTIFIER.findall(text.decode("utf-8", "replace"))
     }
+    in_code = None
+    if before_root is not None:
+        in_code = {
+            word
+            for _type, text in _code_tokens(before_root)
+            for word in _IDENTIFIER.findall(text.decode("utf-8", "replace"))
+            if re.search(r"[a-z]", word)
+        }
     return frozenset(
         name
         for name in changed - left - _KEYWORDS
         if len(re.findall(rf"\b{re.escape(name)}\b", before)) >= 2
+        and (in_code is None or name in in_code)
     )
 
 
@@ -803,20 +816,24 @@ def flag_state_comments(
         root = _parse(data, grammar)
     except Exception:  # noqa: BLE001 - report only; an unparsable file reports nothing
         return []
-    removed = removed_names(before, after, root)
-    if grammar == "csharp":
-        # A name counts only when it is an identifier of the CODE that went: the
-        # words of a deleted comment ("the", "summary") name nothing, and "the
-        # flag" alone is a role, not a state.
-        in_code = {
-            word
-            for _type, text in _code_tokens(_parse(before.encode("utf-8"), grammar))
-            for word in _IDENTIFIER.findall(text.decode("utf-8", "replace"))
-        }
-        removed = frozenset(name for name in removed if name in in_code)
+    # A name counts only when it is an identifier of the CODE that went, with
+    # a lowercase letter: the words of a deleted comment ("the", "summary",
+    # `TODO`) name nothing.
+    # A ``before`` that does not parse costs only that filter, not the report.
+    try:
+        before_root = _parse(before.encode("utf-8"), grammar)
+    except Exception:  # noqa: BLE001 - the unfiltered names are still reported
+        before_root = None
+    removed = removed_names(before, after, root, before_root)
     trigger = _trigger(removed)
     if not trigger.search(after):
         return []
+    # A comment anywhere in the file naming a local the run removed names
+    # something that is gone ("Like criticalEnabled: …"). Only a name no
+    # prose word spells, one with an inner capital, `_` or digit, reaches
+    # that far: "enabled" in a comment elsewhere is a word, not the local.
+    named_gone = [name for name in sorted(removed) if re.search(r"(?<=.)[A-Z_0-9]", name)]
+    gone = re.compile(r"\b(?:" + "|".join(map(re.escape, named_gone)) + r")\b") if named_gone else None
     names = names_pattern(flag_key)
     written, below_deletion = _changed_rows(before, after)
     starts = _line_starts(data)
@@ -837,17 +854,20 @@ def flag_state_comments(
         near = any(r in written for r in rows) or last + 1 in written or last + 1 in below_deletion
         own_line = not data[starts[first] : group[0].start_byte].strip()
         documents = own_line and last + 1 in declarations
+        texts, joined, offsets = _group_texts(data, starts, ends, group, first, last)
+        group_trigger = trigger
         if not near and not documents and not (
             own_line and _reaches_change(data, starts, ends, first, last, written, below_deletion)
         ):
-            continue
-        texts, joined, offsets = _group_texts(data, starts, ends, group, first, last)
+            if gone is None or not gone.search(joined):
+                continue
+            group_trigger = gone
         attached = any(r in written for r in rows) or last + 1 in written
         # The first phrase on a line that does not name the key: a line naming
         # it is the kept-comment report's, but the group's other lines are not.
         hits = [
             (row, match)
-            for match in trigger.finditer(joined)
+            for match in group_trigger.finditer(joined)
             for row in [max(i for i, offset in enumerate(offsets) if offset <= match.start())]
             if not names.search(texts[row].encode("utf-8"))
             # A tool directive instructs a tool, whatever its words say

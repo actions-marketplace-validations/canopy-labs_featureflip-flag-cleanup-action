@@ -399,6 +399,11 @@ class _Run:
     repo_dir: str
     tests: bool
     memo: dict = field(default_factory=dict)
+    #: The flag's key as the code spells it, for a judgment that depends on it (a Go flag
+    #: registry must hold the key); None when the judgment is asked for any key.
+    flag_key: str | None = None
+    #: Whether an answer depended on :attr:`flag_key`.
+    flag_specific: bool = False
 
 
 def repository_extends_sdk(repo_dir: str, language: str, suffixes: tuple[str, ...] = ()) -> bool:
@@ -771,6 +776,21 @@ def judge(run: _Run, declaration: Declaration, position: int, depth: int = 0, st
         return _finding(declaration, why)
     if declaration.body is None:
         return None  # judged through its implementations, which share its name
+    registry = getattr(run.profile, "registry_read", None)
+    verdict = registry(declaration, parameter, run.flag_key) if registry is not None else False
+    if verdict is not False:
+        # Every value it can return is a lookup of the key in an in-house flag store
+        # (Go: :mod:`flag_cleanup.go_registry`), read the way an SDK's read is, when the
+        # store holds this flag's key and production does not pin it there.
+        run.flag_specific = True
+        return None if verdict is True else _finding(declaration, verdict)
+    store = getattr(run.profile, "store_read", None)
+    verdict, per_flag = store(declaration, parameter, run.flag_key, run.tests) if store is not None else (False, False)
+    if verdict is not False:
+        # The whole body is one fixed shape of a read of the key through a known SDK's
+        # payload, or of an in-house store keyed by it (Go: :mod:`flag_cleanup.go_stores`).
+        run.flag_specific = run.flag_specific or per_flag
+        return None if verdict is True else _finding(declaration, verdict)
     uses = 0
     results = 0
     for node in sorted(run.profile.uses(declaration, parameter), key=lambda n: n.start_byte):  # the first use is the one named
@@ -839,6 +859,10 @@ def _node_text(node: Node) -> str:
     return node.text.decode("utf-8", "replace") if node.text is not None else ""
 
 
+#: A call form (:meth:`Profile.key_call_forms`): a test double's expectation recorder, no read.
+EXPECTATION = "expectation"
+
+
 def _reached_by(forms: frozenset[str], declaration: Declaration) -> bool:
     """Whether a call made in one of ``forms`` may run ``declaration``: a call on a value runs a
     method, never a package's function; a bare call, or one on an imported package, runs a
@@ -861,6 +885,7 @@ def key_refusal(
     version: object = None,
     receivers: "Callable[[], frozenset[str] | None] | None" = None,
     forms: frozenset[str] | None = None,
+    flag_key: str | None = None,
 ) -> KeyFinding | None:
     """Why ``accessor(…key…)`` may not read that key, or None when every declaration does.
 
@@ -875,11 +900,20 @@ def key_refusal(
     never answered from a stale entry (the receivers are the caller's, which the
     key holds).
     """
+    if forms and forms <= {EXPECTATION}:
+        # Every key call records a test double's expectation (Go `m.EXPECT().IsEnabled(…)`):
+        # none is a read, so no declaration of the name answers one. What the expectation
+        # stubs is the stub pass's to decide; one it cannot is folded into a value the
+        # recorder's chain cannot take, which the post-transform checks refuse.
+        return None
+    forms = forms - {EXPECTATION} if forms else forms
     memo = source_index.run_memo("key_proof.key_refusal")
     key = (profile.language, source_index.checkout_root(repo_dir), accessor, positions, arities, test_caller, caller, version, forms)
+    if memo is not None and memo.get(key) is _PER_FLAG:
+        key = (*key, flag_key)  # the answer depended on the flag's key
     if memo is not None and key in memo:
         return memo[key]
-    run = _Run(profile, repo_dir, test_caller)
+    run = _Run(profile, repo_dir, test_caller, flag_key=flag_key)
     found: KeyFinding | None = None
     declarations, unparsed = profile.declarations(repo_dir, accessor)
     values = profile.value_bindings(repo_dir, accessor)
@@ -888,11 +922,14 @@ def key_refusal(
     elif values:
         found = KeyFinding(values[0][0], values[0][1], f"binds `{accessor}` to a value a call may invoke, whose body cannot be judged")
     else:
+        outside_app = getattr(profile, "outside_app", None)
         for position in sorted(positions):
             readers = 0
             reached = 0
             unreached: list[Declaration] = []
             noops: list[Declaration] = []
+            outside: list[Declaration] = []
+            abstract = False
             for declaration in declarations:
                 if not declaration.stringy_at(position):
                     continue
@@ -913,13 +950,30 @@ def key_refusal(
                     found = _finding(declaration, f"returns {returned[0]}, not a boolean")
                     break
                 if is_noop(profile, repo_dir, declaration, position):
-                    noops.append(declaration)
+                    if caller is not None and outside_app is not None and outside_app(caller, declaration, test_caller):
+                        # Outside every program the caller is built into: it can run
+                        # nothing for this call (user ruling, "ignore outside the app").
+                        outside.append(declaration)
+                        reached -= 1
+                    else:
+                        noops.append(declaration)
                     continue
                 with _carrying(profile, declaration, position):
                     found = judge(run, declaration, position)
                 if found is not None:
                     break
                 readers += declaration.body is not None
+                abstract = abstract or declaration.body is None
+            repository_base = getattr(profile, "repository_base", None)
+            if found is None and outside and not readers and (
+                abstract or repository_base is None or any(repository_base(n, repo_dir) for n in outside)
+            ):
+                # A declaration of the repository's own with no body, or a dropped no-op
+                # implementing a type of the repository's own (which may redeclare no member
+                # of the name), and no implementation but the one outside the caller's
+                # programs: whatever implements it there is unseen, and may be the same no-op
+                # wired in by the host.
+                found = _finding(outside[0], "never reads the key")
             if found is None and noops and not readers and not external_receiver(
                 receivers() if receivers is not None else None,
                 noops,
@@ -952,8 +1006,15 @@ def key_refusal(
             if found is not None:
                 break
     if memo is not None:
+        if run.flag_specific and memo.get(key) is not _PER_FLAG and len(key) == 9:
+            memo[key] = _PER_FLAG
+            key = (*key, flag_key)
         memo[key] = found
     return found
+
+
+#: A :func:`key_refusal` memo entry whose answers are kept per flag key.
+_PER_FLAG = object()
 
 
 def failing_declarations(

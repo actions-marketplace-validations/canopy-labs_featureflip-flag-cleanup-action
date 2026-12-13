@@ -462,8 +462,10 @@ def theory_write(statement: Node, parameter: str, data: bytes) -> TheoryRows | N
     return _theory(value, None, data)
 
 
-def _theory(value: Node, label: Node | None, data: bytes) -> TheoryRows | None:
-    """:func:`theory_at`'s question, for the parameter ``value`` reads."""
+def _theory(value: Node, label: Node | None, data: bytes, alone: bool = False) -> TheoryRows | None:
+    """:func:`theory_at`'s question, for the parameter ``value`` reads.
+    ``alone`` admits a theory with that one parameter, whose caller makes it
+    a ``[Fact]`` rather than cut its column."""
     spelled = _text(value, data)
     method = _method_of(value)
     if method is None:
@@ -476,7 +478,7 @@ def _theory(value: Node, label: Node | None, data: bytes) -> TheoryRows | None:
         (i for i, p in enumerate(parameters) if (n := p.child_by_field_name("name")) is not None and _text(n, data) == spelled),
         None,
     )
-    if index is None or len(parameters) < 2:
+    if index is None or len(parameters) < (1 if alone else 2):
         return None
     declared = parameters[index]
     type_node = declared.child_by_field_name("type")

@@ -57,6 +57,7 @@ Then:
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from tree_sitter import Node
@@ -69,7 +70,6 @@ from flag_cleanup.ts_tests import (
     _CALLBACKS,
     _FLAG_WORDS,
     _GLOBALS,
-    _HEDGES,
     _QUERY,
     FlagDefault,
     PinnedTest,
@@ -83,7 +83,6 @@ from flag_cleanup.ts_tests import (
     _keyed_by,
     _literal_text,
     _plain,
-    _removed_state_pattern,
     _resolve,
     _sets_key,
     _text,
@@ -123,7 +122,42 @@ class UndecidedTest:
     reason: str
 
 
-Decision = PinnedTest | TrimmedTest | UndecidedTest
+@dataclass(frozen=True)
+class StrippedTest:
+    """A test that gives the flag a value the run takes out, judged again
+    after the engine: taking the value out can leave it identical to a test
+    beside it.
+
+    ``removed`` says the value was the removed branch's. Such a test that
+    comes out identical to a sibling that did not give that value is
+    deleted: the two now run the same code, so one of them tests nothing the
+    other does not, and the one whose title was about the removed branch is
+    the one that goes, unless the file stores a snapshot. Any other identical
+    pair is reported, not edited. See :func:`_twins`.
+    """
+
+    callee: str
+    title: str
+    ordinal: int
+    removed: bool
+    #: What the test passed after its title, as tokens (:func:`_callback_text`),
+    #: before the run: a test the run did not change cannot have been made a
+    #: duplicate.
+    before: str = ""
+
+
+@dataclass(frozen=True)
+class ReportedTest:
+    """A test the run leaves as it is but names in the pull request: it
+    runs the removed branch and its title says that is what it tests, but
+    nothing shows it fails once that branch is gone (see :data:`UNPROVEN`)."""
+
+    callee: str
+    title: str
+    ordinal: int
+
+
+Decision = PinnedTest | TrimmedTest | UndecidedTest | StrippedTest | ReportedTest
 
 #: Why a test was left undecided, worded for the pull request's reader.
 UNCORROBORATED = (
@@ -135,6 +169,11 @@ UNPAIRED = (
     "but no test of the kept branch beside it does exactly the same thing up to "
     "that assertion, so its failing cannot be proven"
 )
+UNPROVEN = (
+    "it runs the branch this removal deletes, its title says that is what it tests, and the "
+    "tests beside it set this flag and no other, but nothing shows which of its assertions "
+    "only that branch passes, so it may fail once the removal lands"
+)
 UNSPLITTABLE = (
     "it runs both branches, asserts what only the deleted one does, and the "
     "part that runs the deleted branch cannot be cut out on its own"
@@ -142,6 +181,9 @@ UNSPLITTABLE = (
 
 #: The suffix a trimmed test's title carries in the deleted-tests report.
 TRIMMED = " (only the part that ran the removed branch was cut)"
+
+#: The suffix of a test deleted for coming out identical to a sibling.
+DUPLICATE = " (identical to {sibling!r} once the flag's value was taken out)"
 
 _REMOVED, _KEPT, _UNKNOWN = "removed", "kept", "unknown"
 
@@ -184,9 +226,11 @@ def decide(
 
     The title-chosen tests of :func:`~flag_cleanup.ts_tests.find_pinned_tests`
     come first and win: a test they delete, or one inside a group they
-    delete, is not judged again here.
+    delete, is not judged again here. A test
+    :func:`~flag_cleanup.ts_tests.find_named_tests` names is named
+    (:class:`ReportedTest`) unless this module decides it on its own.
     """
-    chosen = ts_tests.find_pinned_tests(source, language, flag_key, untreated, default)
+    chosen, named = ts_tests.choose_tests(source, language, flag_key, untreated, default)
     data = source.encode("utf-8")
     root = _parse(source, language)
     titled = _titled_tests(root, data)
@@ -200,6 +244,8 @@ def decide(
         identity = identities[node.id]
         if decision is None:
             decisions.append(identity)
+        elif decision is UNPROVEN:
+            decisions.append(ReportedTest(identity.callee, identity.title, identity.ordinal))
         elif isinstance(decision, str):
             decisions.append(UndecidedTest(identity.callee, identity.title, identity.ordinal, decision))
         else:
@@ -207,22 +253,219 @@ def decide(
             decisions.append(
                 TrimmedTest(identity.callee, identity.title, identity.ordinal, cut, count, texts, flag_key)
             )
+    decided = {(d.callee, d.title, d.ordinal) for d in decisions}
+    decisions.extend(
+        ReportedTest(n.callee, n.title, n.ordinal) for n in named if (n.callee, n.title, n.ordinal) not in decided
+    )
     return decisions
 
 
-def apply(source: str, language: str, decisions: list[Decision]) -> tuple[str, list[str], list[str]]:
+def stripped_tests(
+    source: str, language: str, flag_key: str, untreated: str, decisions: list[Decision]
+) -> list[StrippedTest]:
+    """Every leaf test ``decisions`` (from :func:`decide`) leaves alone that
+    gives the flag a literal value of its own, an override pair or a helper
+    call that pins it: the run takes that value out, which can leave it
+    identical to a test beside it. See :class:`StrippedTest`."""
+    data = source.encode("utf-8")
+    root = _parse(source, language)
+    titled = _titled_tests(root, data)
+    identities = {node.id: ts_tests._identity(node, titled) for node, _c, _t in titled}
+    decided = {(d.callee, d.title, d.ordinal) for d in decisions}
+    taken = [
+        node for node, _c, _t in titled
+        if (identities[node.id].callee, identities[node.id].title, identities[node.id].ordinal) in decided
+    ]
+    calls = pinned_calls(source, language, flag_key)
+    treated = "true" if untreated == "false" else "false"
+    found = []
+    for node, callee, _title in titled:
+        if "describe" in callee.split(".")[0] or any(
+            o.id != node.id and _contains(node, o) for o, _c, _t in titled
+        ):
+            continue
+        identity = identities[node.id]
+        if any(_contains(other, node) for other in taken):
+            continue
+        values = set()
+        for inner in _walk(node):
+            for literal in (untreated, treated):
+                if ts_tests._pins(inner, data, flag_key, literal):
+                    values.add(literal)
+            if inner.type == "call_expression" and (inner.start_byte, inner.end_byte) in calls:
+                values.add(calls[(inner.start_byte, inner.end_byte)])
+        if values:
+            found.append(StrippedTest(
+                identity.callee, identity.title, identity.ordinal, untreated in values, _callback_text(node, data) or ""
+            ))
+    return found
+
+
+def apply(
+    source: str,
+    language: str,
+    decisions: list[Decision],
+    *,
+    has_stored_snapshot: Callable[[], bool] | bool = False,
+    identical: list[tuple[str, str]] | None = None,
+) -> tuple[str, list[str], list[str]]:
     """``source`` with ``decisions`` applied: ``(text, reported titles, refusal reasons)``.
 
     A deleted test is reported by its title, a trimmed one by its title and
-    :data:`TRIMMED`. A trim whose body no longer matches what was decided on,
-    and every undecided test, is a refusal reason instead.
+    :data:`TRIMMED`, a deleted twin by its title and :data:`DUPLICATE`. A
+    trim whose body no longer matches what was decided on, and every
+    undecided test, is a refusal reason instead. ``has_stored_snapshot``
+    says whether the file has a stored snapshot outside its own text (see
+    :func:`_twins`); ``identical`` collects the pairs :func:`_twins` names.
+
+    Every test is found by its identity in the text the run left, before
+    anything is deleted from it: deleting a test renumbers the later tests
+    of its title.
     """
     whole = [d for d in decisions if isinstance(d, PinnedTest)]
-    source, titles = ts_tests.delete_tests(source, language, whole)
     reasons = [f"{d.title!r}: {d.reason}" for d in decisions if isinstance(d, UndecidedTest)]
     trims = [d for d in decisions if isinstance(d, TrimmedTest)]
-    if not trims:
-        return source, titles, reasons
+    trimmed: list[str] = []
+    if trims:
+        # A cut leaves every test in place, so no identity moves.
+        source = _apply_trims(source, language, trims, trimmed, reasons)
+    deletions, pairs = _twins(source, language, decisions, has_stored_snapshot)
+    if identical is not None:
+        identical.extend(pairs)
+    twins = {PinnedTest(d.callee, d.title, d.ordinal): sibling for d, sibling in deletions}
+    source, deleted = ts_tests.delete_test_identities(
+        source, language, [*whole, *twins], comments=frozenset(twins)
+    )
+    titles = [d.title for d in deleted if d not in twins] + trimmed
+    titles += [d.title + DUPLICATE.format(sibling=twins[d]) for d in deleted if d in twins]
+    return source, titles, reasons
+
+
+def chosen_titles(decisions: list[Decision]) -> list[str]:
+    """The title of each test ``decisions`` chose as one of the removed
+    branch: to delete, cut, refuse over or name."""
+    return [d.title for d in decisions if not isinstance(d, StrippedTest)]
+
+
+def reported_tests(decisions: list[Decision]) -> list[str]:
+    """The title of each test ``decisions`` names without changing it."""
+    return [d.title for d in decisions if isinstance(d, ReportedTest)]
+
+
+def identical_pairs(
+    source: str, language: str, decisions: list[Decision], has_stored_snapshot: Callable[[], bool] | bool = False
+) -> list[tuple[str, str]]:
+    """``(title, sibling title)`` for each pair of tests :func:`_twins` names
+    in ``source``, the text the run left before :func:`apply`."""
+    return _twins(source, language, decisions, has_stored_snapshot)[1]
+
+
+def _twins(
+    source: str, language: str, decisions: list[Decision], has_stored_snapshot: Callable[[], bool] | bool = False
+) -> tuple[list[tuple[StrippedTest, str]], list[tuple[str, str]]]:
+    """``(twins to delete, pairs to name)`` among the tests the run took the
+    flag's value out of (:class:`StrippedTest`).
+
+    Such a test is now, callee and callback alike, token for token the same
+    as another leaf test of its innermost group, and was not before the run.
+    One that gave the flag the removed branch's value, beside one that did
+    not, tests nothing the other does not, and is deleted as ``(test,
+    sibling title)``. Every other pair is named as ``(title, sibling
+    title)``: two that both pinned the removed branch, two that neither
+    did, and a twin the file's stored snapshot keeps. A stored snapshot is
+    filed under its test's title, wherever in the file the matcher is called
+    (the test, a group hook, a helper), and deleting the test would orphan
+    it; ``has_stored_snapshot`` says whether one is stored for the file on
+    disk, for a matcher out of sight.
+    """
+    stripped = [d for d in decisions if isinstance(d, StrippedTest)]
+    if not stripped:
+        return [], []
+    data = source.encode("utf-8")
+    root = _parse(source, language)
+    titled = _titled_tests(root, data)
+    identity = {node.id: ts_tests._identity(node, titled) for node, _c, _t in titled}
+
+    def key(d) -> tuple[str, str, int]:
+        return (d.callee, d.title, d.ordinal)
+
+    removed = {key(d) for d in stripped if d.removed}
+    whole = {key(d) for d in decisions if isinstance(d, PinnedTest)}
+    gone = [n for n, _c, _t in titled if key(identity[n.id]) in whole]
+    leaves = [
+        (node, callee, title) for node, callee, title in titled
+        if "describe" not in callee.split(".")[0]
+        and not any(o.id != node.id and _contains(node, o) for o, _c, _t in titled)
+        and not any(_contains(g, node) for g in gone)
+    ]
+    wanted = {key(d): d for d in stripped}
+    texts = {node.id: _callback_text(node, data) for node, _c, _t in leaves}
+    groups = {node.id: _group(node, root, data).id for node, _c, _t in leaves}
+    found: list[tuple[StrippedTest, Node, list[tuple[Node, str]]]] = []
+    for node, callee, _title in leaves:
+        candidate = wanted.get(key(identity[node.id]))
+        mine = texts[node.id]
+        if candidate is None or mine is None or mine == candidate.before:
+            continue
+        same = [
+            (other, other_title) for other, other_callee, other_title in leaves
+            if other.id != node.id and other_callee == callee
+            and groups[other.id] == groups[node.id] and texts[other.id] == mine
+        ]
+        if same:
+            found.append((candidate, node, same))
+
+    stored: bool | None = None
+
+    def snapshotted() -> bool:
+        nonlocal stored
+        if stored is None:
+            stored = bool(ts_tests._STORED_SNAPSHOT.search(source)) or (
+                has_stored_snapshot() if callable(has_stored_snapshot) else bool(has_stored_snapshot)
+            )
+        return stored
+
+    deletions: list[tuple[StrippedTest, str]] = []
+    deleted: set[int] = set()
+    for candidate, node, same in found:
+        kept = [title for other, title in same if key(identity[other.id]) not in removed]
+        if candidate.removed and kept and not snapshotted():
+            deletions.append((candidate, kept[0]))
+            deleted.add(node.id)
+    pairs: list[tuple[str, str]] = []
+    # The tests of the removed branch first, so a pair is named by it.
+    for candidate, node, same in sorted(found, key=lambda f: not f[0].removed):
+        if node.id in deleted:
+            continue
+        others = [title for other, title in same if other.id not in deleted]
+        if not others:
+            continue
+        pair = (candidate.title, others[0])
+        if pair not in pairs and pair[::-1] not in pairs:
+            pairs.append(pair)
+    return deletions, pairs
+
+
+def _callback_text(test: Node, data: bytes) -> str | None:
+    """Everything a test call passes after its title, as its sequence of
+    leaf tokens: whitespace between tokens dropped, whitespace inside a
+    string, template, regex or JSX text kept (JSX text trimmed at its ends,
+    where JSX drops it)."""
+    arguments = test.child_by_field_name("arguments")
+    named = _plain(arguments) if arguments is not None else []
+    if len(named) < 2:
+        return None
+    tokens: list[str] = []
+    for node in named[1:]:
+        for inner in _walk(node):
+            if inner.child_count:
+                continue
+            text = _text(inner, data)
+            tokens.append(text.strip() if inner.type == "jsx_text" else text)
+    return "\x00".join(tokens)
+
+
+def _apply_trims(source: str, language: str, trims: list[TrimmedTest], titles: list[str], reasons: list[str]) -> str:
     data = source.encode("utf-8")
     titled = _titled_tests(_parse(source, language), data)
     spans: list[tuple[int, int]] = []
@@ -240,7 +483,7 @@ def apply(source: str, language: str, decisions: list[Decision]) -> tuple[str, l
         titles.append(trim.title + TRIMMED)
     for start, end in sorted(spans, reverse=True):
         data = data[:start] + data[end:]
-    return data.decode("utf-8"), titles, reasons
+    return data.decode("utf-8")
 
 
 def _trim_spans(statements: list[Node], trim: TrimmedTest, data: bytes) -> list[tuple[int, int]] | None:
@@ -307,11 +550,25 @@ def _contrast(root, data, language, flag_key, untreated, default, titled):
         and not any(o.id != node.id and _contains(node, o) for o, _c, _t in titled)
     ]
     hooks = [n for n in _walk(root) if n.type == "call_expression" and _is_hook(n, data)]
-    if not _attributed(root, data, flag_key, file, [n for n, _t in leaves], hooks):
+    held = _held(root, data, flag_key, file, [n for n, _t in leaves], hooks)
+    if held is None:
         return []
-    setters = [h for h in hooks if any(_sets_key(i, data, flag_key) for i in _walk(h))]
+
+    def sets_flag(scope: Node) -> bool:
+        return any(
+            _sets_key(i, data, flag_key) or (i.type in _NAMES and _text(i, data) in held) for i in _walk(scope)
+        )
+
+    # A hook sets the flag itself, or through a same-file helper it calls
+    # (`beforeEach(() => prime())`); one whose helpers cannot be resolved is
+    # taken to.
+    setters = []
+    for hook in hooks:
+        helpers = _helper_closure([hook], file, set())
+        if helpers is None or any(sets_flag(scope) for scope in (hook, *helpers)):
+            setters.append(hook)
     renders = _testing_library_renders(root, data)
-    context = _Context(file, data, flag_key, calls, default, untreated, treated, renders)
+    context = _Context(file, data, flag_key, calls, default, untreated, treated, renders, held)
 
     parts_of: dict[int, list[_Part]] = {}
     preamble_of: dict[int, list[Node]] = {}
@@ -337,15 +594,22 @@ def _contrast(root, data, language, flag_key, untreated, default, titled):
         removed = [p for p in parts if p.value == _REMOVED]
         proven = [p for p in removed if _paired(preamble_of[node.id], p, peers, context)]
         evident = proven or [p for p in removed if _opposes(p, kept, data)]
-        if not evident:
-            continue
         values = {p.value for p in parts}
-        off_title = bool(_removed_state_pattern(flag_key, untreated).search(title)) and not _HEDGES.search(title)
+        verdict = ts_tests.title_verdict(title, *ts_tests.title_patterns(flag_key, untreated))
+        off_title = verdict == ts_tests.DELETE
         if values == {_REMOVED}:
-            if proven:
+            if evident and verdict == ts_tests.NAME:
+                # A title written as one identifier is never grounds to delete
+                # a test, nor to refuse over one: it is named.
+                found.append((node, UNPROVEN))
+            elif proven:
                 found.append((node, None if off_title else UNCORROBORATED))
-            elif off_title:
+            elif evident and off_title:
                 found.append((node, UNPAIRED))
+            elif not _agrees(removed, kept, data) and _about_this_flag(title, group, root, context):
+                found.append((node, UNPROVEN))
+            continue
+        if not evident:
             continue
         if _UNKNOWN in values or len(proven) != len(evident):
             # Both branches in one test, one of them asserting what only the
@@ -368,6 +632,8 @@ class _Context:
     treated: str
     #: The local names Testing Library's own ``render`` is imported as.
     renders: frozenset[str]
+    #: The constants outside the tests holding a value for the flag (:func:`_held`).
+    held: frozenset[str] = frozenset()
 
 
 def _testing_library_renders(root: Node, data: bytes) -> frozenset[str]:
@@ -389,17 +655,75 @@ def _testing_library_renders(root: Node, data: bytes) -> frozenset[str]:
     return frozenset(names)
 
 
-def _attributed(root, data, flag_key, file, leaves, hooks) -> bool:
-    """Whether every place in the file that gives the flag a value is inside a
-    test, a hook, or a same-file helper one of them calls."""
+def _held(root, data, flag_key, file, leaves, hooks) -> frozenset[str] | None:
+    """The names of the constants outside every test, hook and same-file
+    helper that hold a value for the flag (``const FLAGS_ON = { 'k': true }``),
+    or ``None`` when the file gives the flag a value anywhere else.
+
+    A constant holding such a value may only be read by a test, a hook, a
+    helper, or another constant (which then holds it too): any other read
+    could hand it on out of sight, and the file is not decided. A test that
+    reads one of these names is not decided either (see :func:`_value`), so
+    the rest of the file can be.
+    """
     closure = _helper_closure([*leaves, *hooks], file, set())
     if closure is None:
-        return False
+        return None
     covered = [*leaves, *hooks, *closure]
+
+    def free(node: Node) -> bool:
+        return not any(_contains(scope, node) for scope in covered)
+
+    held: set[str] = set()
     for node in _walk(root):
-        if _sets_key(node, data, flag_key) and not any(_contains(scope, node) for scope in covered):
-            return False
-    return True
+        if _sets_key(node, data, flag_key) and free(node):
+            name = _holding_constant(node, data)
+            if name is None:
+                return None
+            held.add(name)
+    grown = bool(held)
+    while grown:
+        grown = False
+        for node in _walk(root):
+            if node.type not in _NAMES or _text(node, data) not in held or not free(node):
+                continue
+            if node.parent is not None and node.parent.type == "variable_declarator" and (
+                node.parent.child_by_field_name("name") == node
+            ):
+                continue  # the constant's own name
+            name = _holding_constant(node, data)
+            if name is None:
+                return None
+            if name not in held:
+                held.add(name)
+                grown = True
+    return frozenset(held)
+
+
+#: The nodes that read a name.
+_NAMES = frozenset({"identifier", "shorthand_property_identifier"})
+
+
+def _holding_constant(node: Node, data: bytes) -> str | None:
+    """The name of the ``const`` whose value holds ``node``, or ``None``."""
+    ancestor = node.parent
+    while ancestor is not None and ancestor.type != "variable_declarator":
+        if ancestor.type in ("arrow_function", "function_expression", "function_declaration", "class_body",
+                             "statement_block", "call_expression", "new_expression", "assignment_expression"):
+            return None  # computed, or inside code: not a value the constant just holds
+        ancestor = ancestor.parent
+    if ancestor is None:
+        return None
+    name = ancestor.child_by_field_name("name")
+    value = ancestor.child_by_field_name("value")
+    declaration = ancestor.parent
+    if (
+        name is None or name.type != "identifier" or value is None or not _contains(value, node)
+        or declaration is None or declaration.type != "lexical_declaration"
+        or not any(c.type == "const" for c in declaration.children)
+    ):
+        return None
+    return _text(name, data)
 
 
 def _hooked(hook: Node, test: Node, data: bytes) -> bool:
@@ -493,7 +817,9 @@ def _gives_value(scope: Node, context: _Context) -> bool:
     """Whether ``scope`` could give this flag, or another, a value."""
     keys = (context.flag_key, *context.default.siblings)
     return any(_sets_key(n, context.data, key) for n in _walk(scope) for key in keys) or any(
-        n.type == "string" and _literal_text(n, context.data) in keys for n in _walk(scope)
+        (n.type == "string" and _literal_text(n, context.data) in keys)
+        or (n.type in _NAMES and _text(n, context.data) in context.held)
+        for n in _walk(scope)
     )
 
 
@@ -518,6 +844,10 @@ def _value(part: list[Node], context: _Context) -> str:
     for scope, in_helper in [*((s, False) for s in part), *((h, True) for h in helpers)]:
         for node in _walk(scope):
             if _opaque(node, context):
+                return _UNKNOWN
+            if node.type in _NAMES and _text(node, data) in context.held:
+                # A constant holding a value for the flag: read it, and it is
+                # the test's value, which this does not follow.
                 return _UNKNOWN
             if any(_sets_key(node, data, key) for key in context.default.siblings if key != flag_key):
                 return _UNKNOWN
@@ -591,6 +921,93 @@ def _opaque(node: Node, context: _Context) -> bool:
             elif inner.type != "identifier" or _text(inner, data) in context.file.imported:
                 return True
     return False
+
+
+# --- Which flag a title is about ----------------------------------------------
+
+
+def _about_this_flag(title: str, group: Node, root: Node, context: _Context) -> bool:
+    """Whether a test that runs the removed branch says, in its title, that
+    this is what it tests, and its group shows which flag "the flag" is.
+
+    The title names a flag in the removed state, by a subject word ("the
+    flag is off") or a word of the key ("when analytics is off"), unhedged.
+    Neither names THIS flag on its own: a test left at every flag's default
+    runs the removed branch of each one defaulting there. The group settles
+    it: the code directly in the test's innermost group (its own tests,
+    hooks and constants, not a nested group's) sets this flag somewhere and
+    no other the run knows of, so its tests are about this flag.
+    """
+    if ts_tests.hedged(title) or not ts_tests.says(
+        _named_state_pattern(_words_of(context.flag_key), context.untreated, subjects=True), title
+    ):
+        return False
+    # "When the dark flag is off" beside this flag's tests is about the flag
+    # a word of whose key it names, which is not this one.
+    others = set().union(*(_words_of(key) for key in context.default.siblings)) - _words_of(context.flag_key)
+    if others and any(
+        ts_tests.says(_named_state_pattern(others, state, subjects=False), title) for state in ts_tests._STATES
+    ):
+        return False
+    keys = _keys_set_directly(group, root, context)
+    return keys == {context.flag_key}
+
+
+def _words_of(flag_key: str) -> set[str]:
+    """The words of ``flag_key`` that can name it in a title: not its first
+    (usually a namespace), nor a subject, state or generic word."""
+    words = {w for w in ts_tests._key_words(flag_key)[1:] if len(w) > 1 and not w.isdigit()}
+    return words - ts_tests._NOT_QUALIFIERS
+
+
+def _agrees(parts: list[_Part], kept: dict, data: bytes) -> bool:
+    """Whether every assertion of ``parts`` is a query the group's kept-branch
+    tests assert the same way: what such a test checks holds on the branch
+    that stays, so its title is no sign that it fails."""
+    asserting = [
+        statement for part in parts for statement in part.statements
+        if any(n.type == "call_expression" and _text(n.child_by_field_name("function") or n, data) == "expect"
+               for n in _walk(statement))
+    ]
+    if not asserting:
+        return False
+    for statement in asserting:
+        found = _branch_assertions(statement, data)
+        if not found or any(kept.get(key) != sense for _n, sense, key in found):
+            return False
+    return True
+
+
+def _named_state_pattern(words: set[str], state: str, *, subjects: bool) -> re.Pattern[str]:
+    """A title naming a flag in ``state`` by one of ``words`` ("when analytics
+    is off", "the dark flag is off"), or, with ``subjects``, by a subject word
+    too ("when the flag is off")."""
+    names = sorted(map(re.escape, words))
+    subject = "|".join([ts_tests._SUBJECTS, *names] if subjects else names)
+    state_words = rf"(?:{ts_tests._STATES[state]})"
+    return re.compile(
+        rf"\b(?:{subject})\b(?:\W+\w+){{0,2}}?\W+{state_words}\b|\b{state_words}\W+(?:{subject})\b",
+        re.IGNORECASE,
+    )
+
+
+def _keys_set_directly(group: Node, root: Node, context: _Context) -> set[str]:
+    """The flags, of this one and the ones the run knows of, that the code
+    directly in ``group`` sets: by an override, a constant holding one, or a
+    helper call pinning this flag. A nested group's code is its own."""
+    data = context.data
+    keys = (context.flag_key, *context.default.siblings)
+    found: set[str] = set()
+    nested = [n for n in _walk(group) if n.id != group.id and n.type == "call_expression" and _is_group(n, data)]
+    for node in _walk(group):
+        if any(_contains(inner, node) for inner in nested):
+            continue
+        for key in keys:
+            if _sets_key(node, data, key):
+                found.add(key)
+        if node.type == "call_expression" and (node.start_byte, node.end_byte) in context.calls:
+            found.add(context.flag_key)
+    return found
 
 
 # --- What the kept branch shows -----------------------------------------------

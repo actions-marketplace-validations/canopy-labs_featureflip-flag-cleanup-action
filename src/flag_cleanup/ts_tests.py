@@ -101,6 +101,94 @@ _STORED_SNAPSHOT = re.compile(
 _HEDGES = re.compile(r"\b(even|regardless|irrespective|whether|either)\b", re.IGNORECASE)
 
 
+def as_prose(title: str) -> str:
+    """``title`` read as words when it is written as one identifier.
+
+    A title with no whitespace in it is an identifier, and its words are
+    joined by ``_`` or by case: ``nav_entry_hidden_when_flag_off``,
+    ``navEntryHiddenWhenFlagOff``. The title patterns look for words, so they
+    read it as ``nav entry hidden when flag off``. A title with spaces is
+    prose already and is returned unchanged, so a key with ``_`` in it is
+    never split there; :func:`says` asks both spellings.
+    """
+    if not title or re.search(r"\s", title):
+        return title
+    spaced = re.sub(r"_+", " ", title)
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", spaced).strip()
+
+
+def says(pattern: re.Pattern[str], title: str) -> bool:
+    """Whether ``pattern`` matches ``title`` as written, or read as words."""
+    return bool(pattern.search(title)) or bool(pattern.search(as_prose(title)))
+
+
+def hedged(title: str) -> bool:
+    """Whether ``title`` hedges (:data:`_HEDGES`), as written or read as words."""
+    return says(_HEDGES, title)
+
+
+def is_identifier(title: str) -> bool:
+    """Whether ``title`` is written as one identifier, with no whitespace:
+    ``nav_entry_hidden_when_flag_off``, ``navEntryHiddenWhenFlagOff``,
+    ``renders-toggle-off-icon``."""
+    return bool(title) and not re.search(r"\s", title)
+
+
+#: What :func:`title_verdict` says a title asks for.
+DELETE = "delete"
+NAME = "name"
+
+
+def title_verdict(
+    title: str, patterns: list[re.Pattern[str]], identifier_patterns: list[re.Pattern[str]] = ()
+) -> str | None:
+    """Whether ``title`` says the flag is in the removed state, by any of
+    ``patterns``: :data:`DELETE`, :data:`NAME` or ``None``.
+
+    A title with spaces is prose, matched as written against ``patterns``
+    alone, and an unhedged match is grounds to delete its test. A title with
+    NO whitespace is an identifier, asked ``identifier_patterns`` too (the
+    key's words, :func:`_key_words_pattern`), and never is grounds, by any
+    rule: its words are just as likely the name of what the test renders or calls (``rendersToggleOffIcon`` reads
+    "toggle off", ``callsOnToggle`` "on toggle", ``renders-toggle-off-icon``
+    "toggle-off"), and a word of the key can be a component's name too
+    (``rendersNewFeatureOffBadge`` for ``new-feature``). Read as words
+    (:func:`as_prose`), an unhedged match only NAMES the test, which is
+    kept with its pin stripped.
+    """
+    if is_identifier(title):
+        if hedged(title) or not any(says(pattern, title) for pattern in [*patterns, *identifier_patterns]):
+            return None
+        return NAME
+    if _HEDGES.search(title) or not any(pattern.search(title) for pattern in patterns):
+        return None
+    return DELETE
+
+
+def _key_words_pattern(flag_key: str, untreated: str) -> re.Pattern[str] | None:
+    """The key's own words in the removed state, however the key joins them,
+    for an identifier title read as words: ``hidden when old checkout off``
+    for ``old-checkout``, ``old_checkout`` or ``oldCheckout``. It only ever
+    names a test (:func:`title_verdict`)."""
+    words = _key_words(flag_key)
+    if not words:
+        return None
+    key = r"\b" + r"[\s_-]*".join(map(re.escape, words)) + r"\b"
+    state = rf"(?:{_STATES[untreated]})"
+    return re.compile(rf"{key}(?:\W+\w+){{0,2}}?\W+{state}\b|\b{state}\W+{key}", re.IGNORECASE)
+
+
+def title_patterns(
+    flag_key: str, untreated: str, generic: bool = True
+) -> tuple[list[re.Pattern[str]], list[re.Pattern[str]]]:
+    """``(patterns, identifier_patterns)`` for :func:`title_verdict`: the
+    removed-state pattern (generic, or by the key) for every title, and the
+    key's words for an identifier title only. A prose title is never read by
+    the key's words: there the key has to be spelled whole."""
+    words = _key_words_pattern(flag_key, untreated)
+    return [_removed_state_pattern(flag_key, untreated, generic=generic)], [words] if words else []
+
+
 #: The languages this pass runs for: the ones parsed with the TypeScript
 #: grammars, whose entry rules strip every pin rather than declining one.
 _LANGUAGES = frozenset({"ts", "tsx", "js"})
@@ -164,9 +252,33 @@ def find_pinned_tests(
     :func:`registry_defaults`). A test enclosing another chosen one is chosen
     instead of it, so nothing is deleted twice.
     """
+    return choose_tests(source, language, flag_key, untreated, default)[0]
+
+
+def find_named_tests(
+    source: str,
+    language: str,
+    flag_key: str,
+    untreated: str,
+    default: FlagDefault = FlagDefault(),
+) -> list[PinnedTest]:
+    """Every test in ``source`` a rule of :func:`find_pinned_tests` would
+    have chosen but for its title being one identifier: named in the pull
+    request, never deleted (see :func:`title_verdict`)."""
+    return choose_tests(source, language, flag_key, untreated, default)[1]
+
+
+def choose_tests(
+    source: str,
+    language: str,
+    flag_key: str,
+    untreated: str,
+    default: FlagDefault = FlagDefault(),
+) -> tuple[list[PinnedTest], list[PinnedTest]]:
+    """``(tests to delete, tests to name)``: see :func:`find_pinned_tests`
+    and :func:`find_named_tests`."""
     data = source.encode("utf-8")
     root = _parse(source, language)
-    pattern = _removed_state_pattern(flag_key, untreated)
     titled = _titled_tests(root, data)
     index = {id_: n for n, id_ in enumerate(node.id for node, _, _ in titled)}
     # A helper's call pins the flag as plainly as a literal does when the
@@ -180,7 +292,20 @@ def find_pinned_tests(
             and node.type == "call_expression"
         )
 
+    # A title written as one identifier is never grounds to delete a test, by
+    # any rule below: one that would have chosen it NAMES it instead, and it
+    # is kept with its pin stripped. See `title_verdict`.
     chosen: dict[int, Node] = {}
+    named: dict[int, Node] = {}
+
+    def choose(node: Node, verdict: str | None) -> bool:
+        if verdict == DELETE:
+            chosen[node.id] = node
+        elif verdict == NAME:
+            named[node.id] = node
+        return verdict == DELETE
+
+    generic = title_patterns(flag_key, untreated)
     for pair in _walk(root):
         if not pins(pair, untreated):
             continue
@@ -188,8 +313,7 @@ def find_pinned_tests(
         while ancestor is not None:
             if ancestor.id in index:
                 _node, _callee, title = titled[index[ancestor.id]]
-                if pattern.search(title) and not _HEDGES.search(title):
-                    chosen[ancestor.id] = ancestor
+                if choose(ancestor, title_verdict(title, *generic)):
                     break
             ancestor = ancestor.parent
 
@@ -199,14 +323,13 @@ def find_pinned_tests(
     # has to carry it — and the bar is raised to match: the title must name
     # the flag by its KEY, not just say "the flag", and the test must not pin
     # the key to the KEPT branch either, which would contradict its own title.
-    keyed = _removed_state_pattern(flag_key, untreated, generic=False)
     treated = "true" if untreated == "false" else "false"
+    keyed = title_patterns(flag_key, untreated, generic=False)
     for node, _callee, title in titled:
-        if not keyed.search(title) or _HEDGES.search(title):
+        verdict = title_verdict(title, *keyed)
+        if verdict is None or any(pins(pair, treated) for pair in _walk(node)):
             continue
-        if any(pins(pair, treated) for pair in _walk(node)):
-            continue
-        chosen[node.id] = node
+        choose(node, verdict)
 
     # A test can also reach the removed branch by never setting the flag at
     # all, when the registry's default IS that branch: `it('hides the link
@@ -225,7 +348,8 @@ def find_pinned_tests(
         qualified = _qualified_removed_state_pattern(flag_key, untreated, default.siblings)
         setup = _setup_scopes(root, data, flag_key)
         for node, _callee, title in titled:
-            if qualified is None or not qualified.search(title) or _HEDGES.search(title):
+            verdict = None if qualified is None else title_verdict(title, [qualified])
+            if verdict is None:
                 continue
             if any(_contains(scope, node) for scope in setup):
                 continue
@@ -236,42 +360,69 @@ def find_pinned_tests(
                 for inner in _walk(node)
             ):
                 continue
-            chosen[node.id] = node
+            choose(node, verdict)
 
     outermost = [
         node
         for node in chosen.values()
         if not any(_contains(other, node) for other in chosen.values() if other != node)
     ]
-    return [_identity(node, titled) for node in sorted(outermost, key=lambda n: n.start_byte)]
+    # A named test inside a chosen one goes with it; one enclosing a chosen
+    # one, or another named one, is not what the pin is under.
+    named_left = [
+        node
+        for node in named.values()
+        if node.id not in chosen
+        and not any(_contains(other, node) for other in chosen.values())
+        and not any(_contains(node, other) for other in [*chosen.values(), *named.values()] if other != node)
+    ]
+
+    def identities(nodes):
+        return [_identity(node, titled) for node in sorted(nodes, key=lambda n: n.start_byte)]
+
+    return identities(outermost), identities(named_left)
 
 
-def delete_tests(source: str, language: str, tests: list[PinnedTest]) -> tuple[str, list[str]]:
+def delete_tests(
+    source: str, language: str, tests: list[PinnedTest], *, comments: bool = False
+) -> tuple[str, list[str]]:
     """``source`` without ``tests``, and the title of each test it deleted.
 
     A test that is not found, or whose statement shares a line with other
     code, is left in place and not reported: its pin was stripped by the
     rules, and its assertion then fails in CI, which is where a reviewer will
-    see it.
+    see it. With ``comments``, the own-line comments directly above a test
+    (no blank line between) go with it: they describe that test.
     """
+    source, deleted = delete_test_identities(source, language, tests, comments=comments)
+    return source, [test.title for test in deleted]
+
+
+def delete_test_identities(
+    source: str, language: str, tests: list[PinnedTest], *, comments: bool | frozenset[PinnedTest] = False
+) -> tuple[str, list[PinnedTest]]:
+    """As :func:`delete_tests`, with each deleted test's identity, in source
+    order. ``comments`` can also be the set of tests whose comments go."""
     if not tests:
         return source, []
     data = source.encode("utf-8")
     titled = _titled_tests(_parse(source, language), data)
     wanted = set(tests)
     spans: list[tuple[int, int]] = []
-    deleted: list[str] = []
-    for node, _callee, title in titled:
-        if _identity(node, titled) not in wanted:
+    deleted: list[PinnedTest] = []
+    for node, _callee, _title in titled:
+        identity = _identity(node, titled)
+        if identity not in wanted:
             continue
         statement = node.parent
         if statement is None or statement.type != "expression_statement":
             continue
-        span = _own_lines(statement, data)
+        with_comments = comments if isinstance(comments, bool) else identity in comments
+        span = _own_lines(statement, data, _attached_comments(statement, data) if with_comments else None)
         if span is None:
             continue
         spans.append(span)
-        deleted.append(title)
+        deleted.append(identity)
     for start, end in sorted(spans, reverse=True):
         data = data[:start] + data[end:]
     return data.decode("utf-8"), deleted
@@ -1608,18 +1759,35 @@ def _contains(outer: Node, inner: Node) -> bool:
     return outer.start_byte <= inner.start_byte and inner.end_byte <= outer.end_byte
 
 
-def _own_lines(statement: Node, data: bytes) -> tuple[int, int] | None:
+def _attached_comments(statement: Node, data: bytes) -> Node | None:
+    """The first of the own-line comments directly above ``statement``, with
+    no blank line between any two of them, or ``None``."""
+    first = None
+    row = statement.start_point[0]
+    sibling = statement.prev_sibling
+    while sibling is not None and sibling.type == "comment" and sibling.end_point[0] == row - 1:
+        line_start = data.rfind(b"\n", 0, sibling.start_byte) + 1
+        if data[line_start : sibling.start_byte].strip():
+            break  # a trailing comment on the line above belongs to that line
+        first, row = sibling, sibling.start_point[0]
+        sibling = sibling.prev_sibling
+    return first
+
+
+def _own_lines(statement: Node, data: bytes, first: Node | None = None) -> tuple[int, int] | None:
     """The statement's whole lines, plus the blank line deleting it would strand.
 
     Tests are separated by one blank line, so taking a test out leaves either
     two blank lines in a row, or one directly after the block's opening line
     or before its closing one. One blank line goes with the test in each case,
-    so the file reads as if the test had never been there.
+    so the file reads as if the test had never been there. ``first``, when
+    given, is a comment above the statement the lines start at instead.
     """
-    start = data.rfind(b"\n", 0, statement.start_byte) + 1
+    begin = (first or statement).start_byte
+    start = data.rfind(b"\n", 0, begin) + 1
     newline = data.find(b"\n", statement.end_byte)
     end = len(data) if newline == -1 else newline + 1
-    if data[start : statement.start_byte].strip() or data[statement.end_byte : end].strip():
+    if data[start:begin].strip() or data[statement.end_byte : end].strip():
         return None
     previous = _line_before(data, start)
     following_newline = data.find(b"\n", end)
@@ -1655,6 +1823,16 @@ VACUOUS_ASSERTION = "vacuous assertion"
 #: The ``bindings`` kind of a kept test whose title still describes what the
 #: removed branch did. Text: the title.
 STALE_TITLE = "stale test title"
+
+#: The ``bindings`` kind of a kept test the run left identical to a test
+#: beside it by taking the flag's value out of it. Text: its title and the
+#: other's, separated by a newline.
+IDENTICAL_TEST = "identical test"
+
+#: The ``bindings`` kind of a kept test that runs the removed branch and whose
+#: title says that is what it tests, but that nothing proves fails once the
+#: branch is gone, so it is named rather than deleted. Text: its title.
+OFF_BRANCH_TEST = "off-branch test"
 
 #: Testing Library queries: ``getByText``, ``queryAllByRole``, ``findByLabelText``…
 _QUERY = re.compile(r"^(get|query|find)(All)?By(Text|Role|LabelText|PlaceholderText|DisplayValue|AltText|Title|TestId)$")
@@ -1938,17 +2116,17 @@ def stale_scaffolding(
             # A group the run emptied: a kept test counts when its own innermost
             # group is a direct SIBLING of it.
             emptied = len(chain) > 1 and not any(k[: len(chain)] == chain for k in kept_chains)
-            deleted_stems.append((chain, emptied, _stems(t)))
+            deleted_stems.append((chain, emptied, _stems(as_prose(t))))
     titles: list[str] = []
     for node, callee, title in titled:
         if "describe" in callee.split(".")[0]:
             continue  # a group's title names its subject, not a behaviour
-        if title in renamed or key.search(title) or not speaks_of_a_flag(title):
+        if title in renamed or key.search(title) or not speaks_of_a_flag(as_prose(title)):
             continue
         holds = any(_contains(node, statement) for _l, statement in vacuous)
         chain = _chain_in_before(title, before_chains, _describe_chain(node, data))
         shares = any(
-            _stems(title) & stems and (chain == at or (emptied and len(chain) == len(at) and chain[:-1] == at[:-1]))
+            _stems(as_prose(title)) & stems and (chain == at or (emptied and len(chain) == len(at) and chain[:-1] == at[:-1]))
             for at, emptied, stems in deleted_stems
         )
         if holds or shares:

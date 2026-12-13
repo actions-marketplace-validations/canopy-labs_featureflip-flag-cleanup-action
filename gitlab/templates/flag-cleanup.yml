@@ -39,6 +39,9 @@ spec:
     accessors:
       default: ''
       description: The Action's `accessors` input; see README.md.
+    ready-members:
+      default: ''
+      description: The Action's `ready-members` input; see README.md.
     inline-wrappers:
       default: 'true'
       description: The Action's `inline-wrappers` input; see README.md.
@@ -101,6 +104,7 @@ featureflip-flag-cleanup:
     FEATUREFLIP_STALENESS: $[[ inputs.staleness ]]
     FEATUREFLIP_LANGUAGES: $[[ inputs.languages ]]
     FEATUREFLIP_ACCESSORS: $[[ inputs.accessors ]]
+    FEATUREFLIP_READY_MEMBERS: $[[ inputs.ready-members ]]
     FEATUREFLIP_INLINE_WRAPPERS: $[[ inputs.inline-wrappers ]]
     FEATUREFLIP_SIDE_EFFECT_FREE_MODULES: $[[ inputs.side-effect-free-modules ]]
     FEATUREFLIP_SIDE_EFFECT_FREE_CALLS: $[[ inputs.side-effect-free-calls ]]

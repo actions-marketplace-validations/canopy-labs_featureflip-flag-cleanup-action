@@ -1533,9 +1533,40 @@ def _ruby_loose(node) -> str | None:
     return None
 
 
+#: The kinds whose children are statements, one per line or ``;``: the
+#: grammar's statement lists, less ``parenthesized_statements`` (the pair
+#: itself) and ``interpolation``. A loose node stands as a statement in each
+#: of them alike, so a fold that splices a branch (``then``, ``else``) of an
+#: ``if`` that is itself a statement into the list around it moves it between
+#: two of them, which needs no pair: one class, :data:`_RUBY_STATEMENTS`.
+_RUBY_STATEMENT_LISTS = frozenset(
+    {"begin", "begin_block", "block_body", "body_statement", "do", "else", "end_block", "ensure", "program", "then"}
+)
+_RUBY_STATEMENTS = "statements"
+
+#: The statement lists that are a branch of a construct (``if``, ``unless``,
+#: ``case``, ``begin``): one counts as :data:`_RUBY_STATEMENTS` only while that
+#: construct is a statement too.
+_RUBY_BRANCHES = frozenset({"then", "else"})
+
+
+def _ruby_branch_owner(branch):
+    """The construct a ``then``/``else`` branch belongs to, through any
+    ``elsif``, ``when``, ``in`` or ``rescue`` clause between them."""
+    owner = branch.parent
+    while owner is not None and owner.type in ("elsif", "when", "in_clause", "rescue"):
+        owner = owner.parent
+    return owner
+
+
 def _ruby_context(node) -> str:
     """Where a loose node stands: the kind of its nearest ancestor that is
-    not itself a loose node or a ``&&``/``||``/``!`` around it."""
+    not itself a loose node or a ``&&``/``||``/``!`` around it, or
+    :data:`_RUBY_STATEMENTS` for any statement list.
+
+    A branch of a construct that is a VALUE (``x = if <read>\\n  a or b\\nend``)
+    keeps its own kind: spliced into the list around the construct, its
+    statement joins the assignment (``x = a or b`` reads ``(x = a) or b``)."""
     parent = node.parent
     while parent is not None and (
         _ruby_loose(parent) is not None
@@ -1543,7 +1574,18 @@ def _ruby_context(node) -> str:
         or (parent.type == "unary" and _ruby_operator(parent) == "!")
     ):
         parent = parent.parent
-    return parent.type if parent is not None else ""
+    if parent is None:
+        return ""
+    if parent.type not in _RUBY_STATEMENT_LISTS:
+        return parent.type
+    if parent.type in _RUBY_BRANCHES:
+        owner = _ruby_branch_owner(parent)
+        if owner is None or (
+            owner.type not in ("body_statement", "program")
+            and (owner.parent is None or owner.parent.type not in _RUBY_STATEMENT_LISTS)
+        ):
+            return parent.type
+    return _RUBY_STATEMENTS
 
 
 def _ruby_whole_condition(node):
@@ -3799,7 +3841,7 @@ ENGINE_MARKERS: tuple[str, ...] = ("fc-jsx-spread",)
 
 _ERB_TAG_RE = re.compile(r"<%(?!%)(?!-?[=#])(-?)(.*?)(-?)%>", re.DOTALL)
 #: Every tag holding Ruby, output tags included (`<%= form_for x do |f| %>` opens a block).
-_ERB_CODE_RE = re.compile(r"<%(?!%)(?!-?\#)(-?)(=?)(.*?)(-?)%>", re.DOTALL)
+_ERB_CODE_RE = re.compile(r"<%(?!%)(?!-?\#)(-?)(==?|)(.*?)(-?)%>", re.DOTALL)
 _ERB_OPENER_RE = re.compile(r"(?:if|unless|case|while|until|for|begin|def|class|module)\b|.*\bdo\s*(?:\|[^|]*\|)?$", re.DOTALL)
 
 
@@ -3835,6 +3877,140 @@ def _erb_trees(source: str) -> tuple[dict[int, int], list[tuple[int, int]]] | No
         elif _ERB_OPENER_RE.match(code):
             open_blocks.append(match.end() if match.group(2) else None)
     return (trees, spans) if not open_blocks else None
+
+
+#: The Ruby around one tag's code that lets it parse alone as a whole statement or
+#: a block's opener: `<%= link_to a do %>`, `<% items.each { |i| %>`,
+#: `<% case x %>`, `<%= raw(capture do %>`. Any tag may be one of these.
+_ERB_OPENER_FRAMES = ("{}", "{}\nend", "{}\nwhen 1\nend", "{}\n}}", "{}\nnil\nend)")
+#: … and as a middle clause or a closer: `<% else %>`, `<% when 1 %>`,
+#: `<% rescue %>`, `<% end %>`, `<% } %>`, `<% end) %>`. Only a statement tag may
+#: be one: an output tag holding `end` or `elsif` is not a tag ERB compiles.
+_ERB_CLAUSE_FRAMES = (
+    "begin\n{}",
+    "x {{\n{}",
+    "x(y do\n{}",
+    "if x\n{}\nend",
+    "case x\n{}\nend",
+    "begin\n{}\nend",
+)
+#: The words a middle clause or a closer starts with. The grammar reads `end` or
+#: `elsif y` alone without an error, so an output tag holding one is refused by
+#: its first word rather than by a frame.
+_ERB_CLAUSE_START = re.compile(r"(?:end|elsif|else|when|in|rescue|ensure)\b(?![?!])|\}")
+#: A statement tag that is only a value (`<% (b) %>`, `<% + b %>`, `<% [b] %>`):
+#: code left over from an expression the rewrite split, never a statement.
+_ERB_BARE_VALUES = frozenset({"unary", "parenthesized_statements", "array", "integer", "float"})
+
+
+_RUBY_HEREDOC_START = re.compile(r"<<([~-]?)([\"'`]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+
+
+def _erb_heredoc_unterminated(raw: str, kind: str) -> bool:
+    """Whether a heredoc in a tag's code (``raw``, as written between the
+    delimiters) has no terminator line of its own inside the tag.
+
+    ERB appends to the code on its last line (`HTML %>` compiles as
+    `HTML ).to_s`), so a terminator there, or one sharing its line with
+    anything but the indent `<<~` and `<<-` allow, ends nothing: the template
+    does not compile. tree-sitter reads such a heredoc as ending at the end of
+    the code, without an error, so this is asked of the lines themselves."""
+    code = raw.strip()
+    frames = _ERB_OPENER_FRAMES if kind else _ERB_OPENER_FRAMES + _ERB_CLAUSE_FRAMES
+    parser = _parser("ruby")
+    for frame in frames:
+        root = parser.parse(frame.format(code).encode("utf-8")).root_node
+        if not root.has_error:
+            break
+    else:
+        return False
+    # Row 0 of the framed code is this many rows into the raw code.
+    offset = raw[: len(raw) - len(raw.lstrip())].count("\n") - frame[: frame.index("{}")].count("\n")
+    starts = sorted(
+        (node.start_point[0] + offset, node.start_point[1], node.text.decode("utf-8", "replace"))
+        for node in _walk(root)
+        if node.type == "heredoc_beginning"
+    )
+    lines = raw.split("\n")
+    cursor = 0
+    for row, _, text in starts:
+        match = _RUBY_HEREDOC_START.match(text)
+        if match is None:
+            return True
+        indented, name = bool(match.group(1)), match.group(3)
+        line = max(row + 1, cursor)
+        while line < len(lines) and (lines[line].lstrip() if indented else lines[line]) != name:
+            line += 1
+        # The last line is the one ERB appends to.
+        if line >= len(lines) - 1:
+            return True
+        cursor = line + 1
+    return False
+
+
+def _erb_split_tag(before: str, after: str) -> str | None:
+    """The code of a tag the rewrite wrote that ERB does not compile as written;
+    ``None`` when there is none.
+
+    The file's code view joins the tags' code with newlines, and a leading `.`
+    continues the line above, so `<%= [1, 2].map(&:to_s %><% .join("-")) %>`
+    reads as one clean expression there while ERB compiles each tag on its own:
+    one tag's code split across two passed every whole-file check. So each tag
+    the rewrite wrote must parse as Ruby on its own (:data:`_ERB_OPENER_FRAMES`,
+    and for a statement tag :data:`_ERB_CLAUSE_FRAMES` too), must not start
+    with `.` or `&.` (which would continue the tag before it), and a statement
+    tag must not be a bare value (:data:`_ERB_BARE_VALUES`), and an output tag
+    must hold one statement. Tags the input
+    already held (the same code up to whitespace, the same kind) are the
+    customer's and are not judged."""
+    def tags(source: str) -> Counter[tuple[str, str]]:
+        return Counter((m.group(2), " ".join(m.group(3).split())) for m in _ERB_CODE_RE.finditer(source))
+
+    def raw_tags(source: str) -> Counter[tuple[str, str]]:
+        return Counter((m.group(2), m.group(3)) for m in _ERB_CODE_RE.finditer(source))
+
+    # Judged byte for byte, not up to whitespace: a heredoc's terminator moved
+    # onto the closing line is a whitespace change.
+    for kind, raw in sorted(raw_tags(after) - raw_tags(before)):
+        if "<<" in raw and _erb_heredoc_unterminated(raw, kind):
+            return raw.strip()
+    written = tags(after) - tags(before)
+    originals = {(m.group(2), " ".join(m.group(3).split())): m.group(3).strip() for m in _ERB_CODE_RE.finditer(after)}
+    parser = _parser("ruby")
+    for key in sorted(written):
+        kind, code = key[0], originals[key]
+        if not code:
+            continue
+        if code.startswith((".", "&.")):
+            return code
+        if kind and _ERB_CLAUSE_START.match(code):
+            return code
+        frames = _ERB_OPENER_FRAMES if kind else _ERB_OPENER_FRAMES + _ERB_CLAUSE_FRAMES
+        parsed = next(
+            (
+                root
+                for frame in frames
+                if not (root := parser.parse(frame.format(code).encode("utf-8")).root_node).has_error
+            ),
+            None,
+        )
+        if parsed is None:
+            return code
+        if kind and sum(1 for child in parsed.named_children if child.type not in ("comment", "heredoc_body")) > 1:
+            # Two statements in one output tag (`<%= a\nb %>`, `<%= a; b %>`): ERB
+            # renders the last one only, so this is two tags merged, never written.
+            # A heredoc's body parses as a sibling of the expression that opens it,
+            # not as a statement of its own.
+            return code
+        if not kind:
+            root = parser.parse(code.encode("utf-8")).root_node
+            if (
+                not root.has_error
+                and len(root.named_children) == 1
+                and root.named_children[0].type in _ERB_BARE_VALUES
+            ):
+                return code
+    return None
 
 
 def _erb_block_emptied(before: str, edited_text: Callable[[int, int], str], span: tuple[int, int]) -> bool:
@@ -4144,6 +4320,13 @@ def refusal_reason(
         trim = _erb_trim_hazard(before, after)
         if trim is not None:
             return trim
+        split = _erb_split_tag(before, after)
+        if split is not None:
+            return (
+                f"a rewritten tag's Ruby does not parse on its own (`{split[:60]}`): the "
+                "rewrite moved code across tags, and ERB compiles the result into a "
+                "different program or rejects it"
+            )
     if _native_parse_fails(after, language) and not _native_parse_fails(before, language):
         return "the language's own compiler rejects the result"
     if _attribute_residues(after, language) > _attribute_residues(before, language):

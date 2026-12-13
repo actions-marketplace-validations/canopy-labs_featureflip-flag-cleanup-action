@@ -2272,6 +2272,8 @@ def _variable_candidates_of(source: str, language: str) -> tuple[Candidate, ...]
             and node.parent.type == _TS_PROGRAM
         ):
             continue
+        if language == "go":
+            candidates += _go_short_var_name_candidates(node, source_bytes)
         if language == "dart":
             pair = _dart_declared_name_and_value(node)
         elif language == "kt":
@@ -2436,6 +2438,72 @@ def _go_header_candidates(holder: Node, data: bytes) -> list[Candidate]:
         for name in names.named_children
         if name.text != b"_"
     ]
+
+
+def _go_short_var_name_candidates(declaration: Node, data: bytes) -> list[Candidate]:
+    """One candidate per name of a several-name Go ``:=`` that can become ``_``.
+
+    ``org, ok := load()`` with ``org`` stranded and ``ok`` still read cannot
+    lose its declaration (``ok`` needs it) or its call, and Go rejects the
+    unused ``org``. Only the name goes: ``_, ok := load()``, what the engine
+    does for a name its own fold strands. A name is offered when it declares a
+    variable, neither ``_`` nor a redeclaration
+    (:func:`flag_cleanup.go_scope.redeclared`, which a ``:=`` assigns and
+    which strands nothing), and only while another name of the list declares
+    one too: without one the ``:=`` would declare nothing and not build, so
+    the last such name is left and the post-transform check refuses it, as
+    the engine leaves it. Every name of one declaration spans the same node,
+    its name list, as a header's do, so its own-span check sees the other
+    names and nothing else. A single name is the ``x := v`` candidate, not
+    this.
+    """
+    names = declaration.child_by_field_name("left")
+    if names is None or names.type != "expression_list" or len(names.named_children) < 2:
+        return []
+    if any(name.type != "identifier" for name in names.named_children):
+        return []
+    from flag_cleanup import go_scope
+
+    new = [
+        name
+        for name in names.named_children
+        if name.text != b"_" and not go_scope.redeclared(declaration, name)
+    ]
+    if len(new) < 2:
+        return []
+    text = data[declaration.start_byte : declaration.end_byte].decode("utf-8", "replace")
+    return [
+        Candidate(
+            name=name.text.decode("utf-8", "replace"),
+            start=names.start_byte,
+            end=names.end_byte,
+            kind="variable",
+            text=text,
+            binder=(name.start_byte, name.end_byte),
+        )
+        for name in new
+    ]
+
+
+def _go_short_var_names(source: str, candidate: Candidate) -> Node | None:
+    """The name list of the several-name ``:=`` ``candidate`` was offered
+    from (:func:`_go_short_var_name_candidates`), or ``None``."""
+    node = _node_at(source, "go", candidate.start, candidate.end)
+    if node is None or node.type != "expression_list":
+        return None
+    holder = node.parent
+    if holder is None or holder.type != "short_var_declaration" or holder.child_by_field_name("left") != node:
+        return None
+    return node if len(node.named_children) > 1 else None
+
+
+def _go_short_var_blank(source: str, candidate: Candidate) -> str:
+    """``source`` with ``candidate``'s name in its ``:=`` written ``_``. Unlike
+    a header, no trailing blank drops: the right side still yields as many
+    values as the list names."""
+    data = source.encode("utf-8")
+    start, end = candidate.binder
+    return (data[:start] + b"_" + data[end:]).decode("utf-8")
 
 
 def _go_header_names(source: str, candidate: Candidate) -> Node | None:
@@ -3298,6 +3366,8 @@ def _apply(source: str, candidate: Candidate, language: str) -> str | None:
         names = _go_header_names(source, candidate)
         if names is not None:
             return _go_header_rewrite(source, candidate, names)
+        if _go_short_var_names(source, candidate) is not None:
+            return _go_short_var_blank(source, candidate)
     if candidate.replacement is not None:
         return (
             data[: candidate.start]
@@ -4860,6 +4930,10 @@ def go_local_reads(source: str, binder: tuple[int, int]) -> list[tuple[int, int]
     for candidate in _variable_candidates(source, "go"):
         if candidate.binder != binder:
             continue
+        if _go_short_var_names(source, candidate) is not None:
+            # One name of several in a `:=`: the pass blanks it only while
+            # another stays new, which this proof does not model.
+            return None
         if not _bound_name_occurs_once_in_own_span(candidate, source, "go"):
             return None
         scopes = _matching_scope(source, source, candidate, "go")

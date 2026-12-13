@@ -71,11 +71,13 @@ def _field_of(node: Node) -> str | None:
 def _may_bind(identifier: Node) -> bool:
     """Whether an identifier occurrence is, or may be, a binding of its name (a superset:
     anything inside a parameter list or an import, say, counts)."""
-    ancestor = identifier.parent
+    child, ancestor = identifier, identifier.parent
     while ancestor is not None:
-        if ancestor.type in _BINDING_ANCESTORS:
+        # An `except` clause binds only its `as` target; its handler body is a block
+        # like any other, judged by the fields below.
+        if ancestor.type in _BINDING_ANCESTORS and not (ancestor.type == "except_clause" and child.type == "block"):
             return True
-        ancestor = ancestor.parent
+        child, ancestor = ancestor, ancestor.parent
     node = identifier
     while node.parent is not None:
         parent = node.parent
@@ -306,7 +308,8 @@ def python_calls_trusted(
     """Whether ``path`` calls ``accessor`` handed the key (a literal or one of
     ``constants``, at one of ``positions`` or by keyword) at least once, and every such
     call resolves to one of the ``trusted`` qualified names."""
-    from flag_cleanup.wrapper_python import _read, _spells_key_py, _text, _walk, parse
+    from flag_cleanup import python_locals
+    from flag_cleanup.wrapper_python import _call_items, _hands_key_py, _keyword_values, _read, _text, _walk, parse
 
     text = _read(path)
     if text is None:
@@ -314,6 +317,7 @@ def python_calls_trusted(
     root = parse(text)
     if root.has_error:
         return False
+    names = python_locals.Lazy(path, text)
     memo: dict[str, str | None] = {}
     seen = False
     for node in _walk(root):
@@ -325,15 +329,12 @@ def python_calls_trusted(
         name = _text(function) if function.type == "identifier" else _text(function.child_by_field_name("attribute"))
         if name != accessor:
             continue
-        arguments = node.child_by_field_name("arguments")
-        items = [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+        # The key proof's own question (`KeyProfile.key_calls`): a call it counts is one this counts.
+        items = _call_items(node)
         positional = [c for c in items if c.type != "keyword_argument"]
-        keyed = any(p < len(positional) and _spells_key_py(positional[p], key, constants) for p in positions) or any(
-            item.type == "keyword_argument"
-            and item.child_by_field_name("value") is not None
-            and _spells_key_py(item.child_by_field_name("value"), key, constants)
-            for item in items
-        )
+        keyed = any(
+            p < len(positional) and _hands_key_py(positional[p], key, constants, names) for p in positions
+        ) or any(_hands_key_py(value, key, constants, names) for value in _keyword_values(items))
         if not keyed:
             continue
         qualified = python_qualified(node, root, memo)

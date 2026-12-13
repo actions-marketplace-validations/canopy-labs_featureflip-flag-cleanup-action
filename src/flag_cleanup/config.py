@@ -168,6 +168,16 @@ class Config:
     #: above, so nothing folds their reads; a flag the checkout reads through
     #: one is refused, naming it. See :func:`reads_as_negative`.
     ambiguous_accessors: tuple[str, ...] = ()
+    #: Accessors that return an OBJECT whose member holds the flag's value,
+    #: written ``useBooleanFlag.value`` in the ``accessors`` input, as
+    #: ``(name, member)``. In no list above: no rule folds a call of one.
+    #: TypeScript and JavaScript; see :mod:`flag_cleanup.ts_member_reads`.
+    member_accessors: tuple[tuple[str, str], ...] = ()
+    #: The ``ready-members`` input, as ``(name, member)``: a member of a
+    #: :attr:`member_accessors` result that says the value is ready to use
+    #: (``booleanFlag.isReady``), read as ``true`` once the flag is a
+    #: constant. Only a member declared here is ever folded that way.
+    ready_members: tuple[tuple[str, str], ...] = ()
     ignore: frozenset[str] = frozenset()
     #: Flag keys this run may propose, as an ALLOWlist. Empty — the default —
     #: means no filtering, so an existing workflow is unaffected.
@@ -305,9 +315,26 @@ class Config:
                 "FEATUREFLIP_FLAG_MAPS names a map of flags, which only a TypeScript or "
                 "JavaScript run reads, but FEATUREFLIP_LANGUAGES includes neither"
             )
-        accessors, gates, key_positions, negated_accessors, ambiguous_accessors = _parse_accessors(
-            _get(env, "FEATUREFLIP_ACCESSORS", "")
+        member_accessors, other_accessors = _parse_member_accessors(_get(env, "FEATUREFLIP_ACCESSORS", ""))
+        if member_accessors and not {"ts", "tsx", "js"} & set(languages):
+            raise ConfigError(
+                f"FEATUREFLIP_ACCESSORS value(s) "
+                f"{', '.join(repr(f'{name}.{member}') for name, member in member_accessors)} name the "
+                "member of an accessor's object result, which only a TypeScript or JavaScript run "
+                "reads, but FEATUREFLIP_LANGUAGES includes neither"
+            )
+        ready_members = _parse_ready_members(_get(env, "FEATUREFLIP_READY_MEMBERS", ""), member_accessors)
+        accessors, gates, key_positions, negated_accessors, ambiguous_accessors = _parse_accessors(other_accessors)
+        clash = sorted(
+            {name for name, _m in member_accessors}
+            & {*accessors, *negated_accessors, *ambiguous_accessors, *(n for n, _ in key_positions)}
         )
+        if clash:
+            raise ConfigError(
+                f"FEATUREFLIP_ACCESSORS names {', '.join(repr(n) for n in clash)} both with a member "
+                "(`name.member`) and without; an accessor returns the flag's value or an object "
+                "holding it, never both"
+            )
         properties = [name for name, at in key_positions if isinstance(at, str)]
         if properties and not {"ts", "tsx", "js"} & set(languages):
             raise ConfigError(
@@ -387,6 +414,8 @@ class Config:
             key_positions=key_positions,
             negated_accessors=negated_accessors,
             ambiguous_accessors=ambiguous_accessors,
+            member_accessors=member_accessors,
+            ready_members=ready_members,
             side_effect_free_modules=_split_csv(
                 _get(env, "FEATUREFLIP_SIDE_EFFECT_FREE_MODULES", ""), default=()
             ),
@@ -490,6 +519,65 @@ def reads_as_negative(name: str) -> bool:
             continue
         return True
     return False
+
+
+_MEMBER_ACCESSOR_RE = re.compile(r"\A(?P<name>[A-Za-z_][A-Za-z0-9_]*)\.(?P<member>[A-Za-z_][A-Za-z0-9_]*)\Z")
+
+
+def _parse_member_accessors(value: str) -> tuple[tuple[tuple[str, str], ...], str]:
+    """Split ``name.member`` items (an accessor returning an object whose
+    ``member`` is the flag's value) out of ``FEATUREFLIP_ACCESSORS``; return
+    them and the rest of the value. A name may be given one member only.
+    Exactly ``name.member``: a gate component (``Flags.Gate[name]``) and any
+    other dotted item are left to :func:`_parse_accessors`."""
+    pairs: dict[str, str] = {}
+    rest: list[str] = []
+    for item in _split_csv(value, default=()):
+        match = _MEMBER_ACCESSOR_RE.match(item)
+        if match is None:
+            # Anything else, `Flags.Gate[name]` and `a.b.c` included, is for
+            # `_parse_accessors` to accept or reject.
+            rest.append(item)
+            continue
+        name, member = match["name"], match["member"]
+        if pairs.get(name, member) != member:
+            raise ConfigError(
+                f"FEATUREFLIP_ACCESSORS names {name!r} with two members; one member holds the flag's value"
+            )
+        pairs[name] = member
+    return tuple(pairs.items()), ", ".join(rest)
+
+
+def _parse_ready_members(
+    value: str, member_accessors: tuple[tuple[str, str], ...]
+) -> tuple[tuple[str, str], ...]:
+    """``FEATUREFLIP_READY_MEMBERS``: ``name.member`` items, each naming an
+    accessor declared with its member in ``FEATUREFLIP_ACCESSORS`` and another
+    member of its result, one per accessor."""
+    declared = dict(member_accessors)
+    pairs: dict[str, str] = {}
+    for item in _split_csv(value, default=()):
+        match = _MEMBER_ACCESSOR_RE.match(item)
+        if match is None:
+            raise ConfigError(
+                f"FEATUREFLIP_READY_MEMBERS item {item!r} is not `name.member` "
+                "(such as `useBooleanFlag.isReady`)"
+            )
+        name, member = match["name"], match["member"]
+        if name not in declared:
+            raise ConfigError(
+                f"FEATUREFLIP_READY_MEMBERS names {item!r}, but FEATUREFLIP_ACCESSORS does not "
+                f"declare {name!r} with the member holding the flag's value (such as `{name}.value`)"
+            )
+        if member == declared[name]:
+            raise ConfigError(
+                f"FEATUREFLIP_READY_MEMBERS names {item!r}, the member FEATUREFLIP_ACCESSORS "
+                "declares as the flag's value; the ready member is another one"
+            )
+        if pairs.get(name, member) != member:
+            raise ConfigError(f"FEATUREFLIP_READY_MEMBERS names {name!r} with two members; give one")
+        pairs[name] = member
+    return tuple(pairs.items())
 
 
 def _parse_accessors(

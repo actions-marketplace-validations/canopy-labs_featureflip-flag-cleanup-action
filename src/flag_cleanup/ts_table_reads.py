@@ -283,7 +283,11 @@ def type_only(node: Node) -> bool:
 
 
 def comment_ranges(root: Node, shift: int = 0) -> list[tuple[int, int]]:
-    """Byte ranges of the comments under ``root``, moved by ``shift``: prose, not code."""
+    """Byte ranges of the comments under ``root``, moved by ``shift``: prose,
+    not code. None in a parse with an error, where a comment may be code the
+    parse went wrong on (JSX text ``see // {f[k]}`` read without JSX)."""
+    if root.has_error:
+        return []
     return [(n.start_byte + shift, n.end_byte + shift) for n in ts_syntax._walk(root) if n.type == "comment"]
 
 
@@ -427,8 +431,11 @@ def _plain_value(value: Node) -> bool:
 
 
 def _specifier_ranges(root: Node) -> list[tuple[int, int]]:
-    """Byte ranges of module specifier strings (``'./flags'``): a path, not a mention."""
+    """Byte ranges of module specifier strings (``'./flags'``): a path, not a
+    mention. None in a parse with an error (see :func:`comment_ranges`)."""
     ranges: list[tuple[int, int]] = []
+    if root.has_error:
+        return ranges
     for node in ts_syntax._walk(root):
         if node.type in ("import_statement", "export_statement"):
             source = node.child_by_field_name("source")

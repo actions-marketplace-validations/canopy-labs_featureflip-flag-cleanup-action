@@ -231,7 +231,24 @@ inputs:
       value in YAML), and folds to the opposite of the served value; a name
       that reads as the opposite (`isDisabled`, `inactive`, `featureOff`) is
       not used until written `!name`, or `+name` if it returns the served value
-      anyway; each flag read through it is refused.
+      anyway; each flag read through it is refused. TypeScript and
+      JavaScript: an accessor that returns an object holding the flag's value
+      in one member is named with that member, `useBooleanFlag.value`.
+    required: false
+    default: ''
+  ready-members:
+    description: >-
+      TypeScript and JavaScript only: comma-separated `name.member` items,
+      each naming an accessor that `accessors` declares with its member
+      (`useBooleanFlag.value`) and another member of its result that says the
+      value is ready to use, such as `useBooleanFlag.isReady`. Once the flag is
+      removed its value no longer has to load, so a read of that member
+      through the removed flag's key is folded to `true`, in the same shapes
+      as the value member (`const { value, isReady } = useBooleanFlag('k')`
+      becomes one declaration per name). Without it any such read refuses the
+      flag. A name `accessors` does not declare with a member, or the value
+      member itself, fails the run (exit 2). Empty (the default) changes
+      nothing.
     required: false
     default: ''
   inline-wrappers:
@@ -516,6 +533,7 @@ runs:
     FEATUREFLIP_STALENESS: ${{ inputs.staleness }}
     FEATUREFLIP_LANGUAGES: ${{ inputs.languages }}
     FEATUREFLIP_ACCESSORS: ${{ inputs.accessors }}
+    FEATUREFLIP_READY_MEMBERS: ${{ inputs.ready-members }}
     FEATUREFLIP_INLINE_WRAPPERS: ${{ inputs.inline-wrappers }}
     FEATUREFLIP_SIDE_EFFECT_FREE_MODULES: ${{ inputs.side-effect-free-modules }}
     FEATUREFLIP_SIDE_EFFECT_FREE_CALLS: ${{ inputs.side-effect-free-calls }}

@@ -1378,6 +1378,12 @@ def _msbuild_files(
             for value in _paths(project):
                 if not knows_project and _PROJECT_RELATIVE.search(value):
                     return None  # the importing project's path: any project's
+                above = _file_above(value, path.parent)
+                if above is not None:
+                    if not above:
+                        return None  # a search this cannot finish, or one that finds nothing
+                    pending.append((above[0], False))
+                    continue
                 resolved = _relative(value, path.parent)
                 if resolved is None:
                     if value.lower().endswith(_IMPORTED_ANYWHERE) and not closure_only:
@@ -1391,6 +1397,43 @@ def _msbuild_files(
                 elif not _guarded(attributes.get("condition"), resolved, path.parent, knows_project):
                     return None  # an import this cannot see may hold anything
     return projects, texts, users
+
+
+#: ``$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '<start>'))``: the
+#: nearest file of that name in ``<start>`` or a directory above it, the usual way
+#: a nested ``Directory.Build.props`` chains to the one above it.
+_FILE_ABOVE = re.compile(
+    r"""\$\(\s*\[MSBuild\]::GetPathOfFileAbove\(\s*'([^'$@%;/\\]+)'\s*,\s*'([^']*)'\s*\)\s*\)""",
+    re.IGNORECASE,
+)
+
+
+def _file_above(value: str, base: Path) -> list[Path] | None:
+    """What an ``<Import>`` of ``$([MSBuild]::GetPathOfFileAbove('name', 'start'))``
+    imports: ``[file]``, the nearest ``name`` in ``start`` (resolved against
+    ``base``, ``$(MSBuildThisFileDirectory)`` included) or a directory above it,
+    as MSBuild searches (the start itself first). ``[]`` when the start does not
+    resolve to a plain path, a directory holds two files of the name ignoring
+    case, or no directory up to the file system's root holds one. None when
+    ``value`` is not that call at all. The one-argument form starts from a
+    directory this does not model, and is not matched."""
+    match = _FILE_ABOVE.fullmatch(value.strip())
+    if match is None:
+        return None
+    written = match.group(2).strip()
+    substituted = _PROJECT_DIRECTORY.sub(lambda _m: str(base), _THIS_DIRECTORY.sub(lambda _m: str(base) + "/", written))
+    if not written or not (substituted.startswith("/") or re.match(r"[A-Za-z]:[\\/]", substituted)):
+        return []  # a relative start is resolved against MSBuild's working directory, not this file
+    start = _relative(written, base)
+    if start is None:
+        return []
+    for directory in (start, *start.parents):
+        found = _existing(directory / match.group(1))
+        if found is None:
+            return []
+        if found:
+            return found
+    return []
 
 
 def _existing(path: Path) -> list[Path] | None:
@@ -1546,10 +1589,11 @@ def _graph(repo_dir: str) -> dict[Path, frozenset[Path]] | None:
     from flag_cleanup import source_index
 
     root = Path(source_index.checkout_root(repo_dir)).resolve()
+    # Every project kind: an F# or VB project referencing a C# one is a program it is built into.
     listed = [
         Path(f.resolved)
-        for f in source_index.files(repo_dir, {".csproj"}, with_ignored=True)
-        if f.path.name.endswith(".csproj")
+        for f in source_index.files(repo_dir, set(_PROJECT_KINDS), with_ignored=True)
+        if f.path.name.endswith(_PROJECT_KINDS)
     ]
     anywhere = [Path(f.resolved) for f in source_index.files(repo_dir, set(_IMPORTED_ANYWHERE), with_ignored=True)]
     reached = _msbuild_files(listed, anywhere)
@@ -1579,15 +1623,90 @@ def _graph(repo_dir: str) -> dict[Path, frozenset[Path]] | None:
         for outside in _linked_files(text, directory):
             if outside is None or not cross_file_keys.within(outside, root):
                 return None
-            linked.setdefault(outside, set()).add(directory)
+            # MSBuild on Windows and macOS opens the file ignoring case: record the file it opens.
+            found = _existing(outside)
+            if found is None:
+                return None  # several files match it ignoring case
+            linked.setdefault(found[0].resolve() if found else outside, set()).add(directory)
         graph.setdefault(directory, set()).update(t.parent for t in targets)
     _LINKED[repo_dir] = {k: frozenset(v) for k, v in linked.items()}
+    own: dict[Path, list[str]] = {}
+    for project in projects:
+        own.setdefault(project.parent, []).append(texts[project])
+    _MSBUILD_TEXTS[repo_dir] = (
+        {k: "\n".join(v) for k, v in own.items()},
+        "\n".join(t for p, t in texts.items() if p not in projects),
+    )
     return {k: frozenset(v) for k, v in graph.items()}
 
 
 #: ``repo_dir`` -> file -> the projects linking it in from outside their
 #: directory (:func:`project_graph`).
 _LINKED: dict[str, dict[Path, frozenset[Path]]] = {}
+#: ``repo_dir`` -> (project directory -> its project files' text, every other
+#: MSBuild file's text, joined) (:func:`project_graph`).
+_MSBUILD_TEXTS: dict[str, tuple[dict[Path, str], str]] = {}
+#: ``repo_dir`` -> the projects compiling a file that may load an assembly at
+#: run time (:func:`runtime_loaders`).
+_RUNTIME_LOADS: dict[str, frozenset[Path]] = {}
+
+#: A project reference whose assembly is not copied beside the referencing one
+#: (``Private="false"``, ``<Private>false</Private>``, ``ExcludeAssets`` runtime
+#: or all): the shape of a plugin built against its host, then loaded by it.
+_UNCOPIED_REFERENCE = re.compile(
+    r"""\bPrivate\s*=\s*["']\s*false|<\s*Private\s*>\s*false|"""
+    r"""\bExcludeAssets\s*=\s*["'][^"']*\b(?:runtime|all)\b|<\s*ExcludeAssets\s*>[^<]*\b(?:runtime|all)\b""",
+    re.IGNORECASE,
+)
+
+#: A call that loads an assembly, or a type, the program does not reference:
+#: ``AssemblyLoadContext.LoadFromAssemblyPath``, ``Assembly.LoadFrom``/``LoadFile``,
+#: ``Assembly.Load`` (any overload but the app's own name, the ASP.NET Core idiom
+#: ``Assembly.Load(new AssemblyName(env.ApplicationName))``), ``Type.GetType(name)``,
+#: ``Activator.CreateInstanceFrom``, and Scrutor's scans of every dependency or of
+#: assemblies it is handed.
+_RUNTIME_LOAD = re.compile(
+    r"\b(?:LoadFromAssemblyPath|LoadFromAssemblyName|LoadFromStream|LoadFromNativeImagePath|LoadFrom|LoadFile|"
+    r"CreateInstanceFrom|CreateInstanceFromAndUnwrap|FromApplicationDependencies|FromAssemblyDependencies|"
+    r"FromDependencyContext|FromAssemblies)\s*[<(]"
+    r"|\bType\s*\.\s*GetType\s*\(\s*[^\s)]"
+    r"|\bCurrentDomain\s*\.\s*Load\s*\("
+    r"|\bAssembly\s*\.\s*Load\s*\((?!\s*new\s+(?:[\w.]+\.)?AssemblyName\s*\(\s*[\w.]*\bApplicationName\s*\)\s*\))"
+)
+
+
+def uncopied_reference(repo_dir: str, projects: Iterable[Path]) -> bool:
+    """Whether a project file of ``projects``, or any MSBuild file the checkout's
+    projects import, declares a reference whose assembly is not copied
+    (:data:`_UNCOPIED_REFERENCE`). True when the graph is untrusted."""
+    if project_graph(repo_dir) is None or repo_dir not in _MSBUILD_TEXTS:
+        return True
+    own, imported = _MSBUILD_TEXTS[repo_dir]
+    if _UNCOPIED_REFERENCE.search(imported):
+        return True
+    return any(_UNCOPIED_REFERENCE.search(own.get(p, "")) for p in projects)
+
+
+def runtime_loaders(repo_dir: str) -> frozenset[Path] | None:
+    """The project directories compiling a C# file that may load an assembly or a
+    type at run time (:data:`_RUNTIME_LOAD`), comments and strings included, or
+    that cannot be read; None when the graph is untrusted. A file outside every
+    project is compiled by none. Scanned once per ``repo_dir``."""
+    graph = project_graph(repo_dir)
+    if graph is None:
+        return None
+    if repo_dir not in _RUNTIME_LOADS:
+        from flag_cleanup import source_index
+        from flag_cleanup import wrapper_csharp as wc
+
+        projects = frozenset(graph)
+        found: set[Path] = set()
+        for source in source_index.files(repo_dir, (".cs",), with_ignored=True):
+            text = wc._read(str(source.path))
+            if text is None or _RUNTIME_LOAD.search(text):
+                found.update(_enclosing(str(Path(source.path).resolve()), projects, repo_dir))
+        _RUNTIME_LOADS[repo_dir] = frozenset(found)
+    return _RUNTIME_LOADS[repo_dir]
 
 
 def _linked_files(text: str, project: Path) -> list[Path | None]:
@@ -4679,6 +4798,8 @@ def reset_cache() -> None:
     _GRAPHS.clear()
     _ISOLATED.clear()
     _LINKED.clear()
+    _MSBUILD_TEXTS.clear()
+    _RUNTIME_LOADS.clear()
     _SCANS.clear()
     _METHOD_NAMES.clear()
     _ROUTES.clear()
@@ -4980,6 +5101,8 @@ def _app_project(
         directory = target.parent
     else:
         return None, "not a project file or a directory holding one"
+    if not any(f.is_file() and f.suffix.lower() == ".csproj" for f in directory.iterdir()):
+        return None, "an F# or VB project, whose types this run does not read"
     if graph is not None and directory not in graph:
         return None, "a project this run has not read"
     return directory, None

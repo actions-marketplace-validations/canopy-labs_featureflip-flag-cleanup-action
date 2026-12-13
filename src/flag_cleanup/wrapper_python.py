@@ -51,7 +51,7 @@ from pathlib import Path
 
 from tree_sitter import Node
 
-from flag_cleanup import cross_file_keys, key_const, mock_stubs, source_bytes, syntax
+from flag_cleanup import cross_file_keys, key_const, mock_stubs, python_locals, source_bytes, syntax
 from flag_cleanup import wrapper_inline as wi
 
 logger = logging.getLogger(__name__)
@@ -1243,6 +1243,7 @@ class KeyProfile:
         root = parse(text)
         if root.has_error:
             return None
+        names = python_locals.Lazy(path, text)
         kinds: set[str] = set()
         for node in _walk(root):
             if node.type != "call":
@@ -1251,16 +1252,14 @@ class KeyProfile:
             name = function.child_by_field_name("attribute") if function is not None and function.type == "attribute" else None
             if function is None or (function.type == "identifier" and _text(function) == accessor):
                 if function is not None:
-                    arguments = node.child_by_field_name("arguments")
-                    positional = [c for c in (arguments.named_children if arguments is not None else ()) if c.type not in ("comment", "keyword_argument")]
-                    if any(p < len(positional) and _spells_key_py(positional[p], key, constants) for p in positions):
+                    positional = [c for c in _call_items(node) if c.type != "keyword_argument"]
+                    if any(p < len(positional) and _hands_key_py(positional[p], key, constants, names) for p in positions):
                         return None  # a bare call: no receiver
                 continue
             if name is None or _text(name) != accessor:
                 continue
-            arguments = node.child_by_field_name("arguments")
-            positional = [c for c in (arguments.named_children if arguments is not None else ()) if c.type not in ("comment", "keyword_argument")]
-            if not any(p < len(positional) and _spells_key_py(positional[p], key, constants) for p in positions):
+            positional = [c for c in _call_items(node) if c.type != "keyword_argument"]
+            if not any(p < len(positional) and _hands_key_py(positional[p], key, constants, names) for p in positions):
                 continue
             receiver = function.child_by_field_name("object")
             definition = node.parent
@@ -1799,6 +1798,7 @@ class KeyProfile:
         if root.has_error:
             return None
         found: dict[int, set[int]] = {}
+        names = python_locals.Lazy(path, text)
         for node in _walk(root):
             if node.type != "call":
                 continue
@@ -1808,21 +1808,15 @@ class KeyProfile:
             name = _text(function) if function.type == "identifier" else _text(function.child_by_field_name("attribute"))
             if name != accessor:
                 continue
-            arguments = node.child_by_field_name("arguments")
-            items = [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+            items = _call_items(node)
             positional = [c for c in items if c.type != "keyword_argument"]
             for position in positions:
                 if position >= len(positional):
                     continue
-                if opaque is not None:
-                    opaque.extend(_last_identifier_py(positional[position]))
-                if _spells_key_py(positional[position], key, constants):
+                if _hands_key_py(positional[position], key, constants, names, opaque):
                     found.setdefault(position, set()).add(len(items))
-            for item in items:
-                value = item.child_by_field_name("value") if item.type == "keyword_argument" else None
-                if value is not None and opaque is not None:
-                    opaque.extend(_last_identifier_py(value))
-                if value is not None and _spells_key_py(value, key, constants):
+            for value in _keyword_values(items):
+                if _hands_key_py(value, key, constants, names, opaque):
                     for position in range(8):  # by keyword: whichever parameter it names
                         found.setdefault(position, set()).add(len(items))
         return found
@@ -2119,6 +2113,41 @@ def _last_identifier_py(argument: Node) -> list[str]:
     if last.type == "attribute":
         last = last.child_by_field_name("attribute") or last
     return [_text(last)] if last.type == "identifier" else []
+
+
+def _call_items(call: Node) -> list[Node]:
+    """A call's arguments, comments left out."""
+    arguments = call.child_by_field_name("arguments")
+    return [] if arguments is None else [c for c in arguments.named_children if c.type != "comment"]
+
+
+def _keyword_values(items: list[Node]) -> list[Node]:
+    """The values of a call's keyword arguments: each may be handed to a key parameter."""
+    return [
+        value
+        for value in (c.child_by_field_name("value") for c in items if c.type == "keyword_argument")
+        if value is not None
+    ]
+
+
+def _hands_key_py(
+    argument: Node, key: str, constants: frozenset[str], names: "python_locals.Lazy | python_locals.Locals | None", opaque: list | None = None
+) -> bool:
+    """Whether an argument may hand the key: it spells it, or is one of ``constants``.
+
+    A bare name that resolves to a function-local binding (``names``,
+    :mod:`flag_cleanup.python_locals`) is asked through its bindings instead: it hands the
+    key when one spells it, or reads one of ``constants``. ``opaque``, when given, collects
+    the names whose holding the key only the flag's constants can tell."""
+    if argument.type == "identifier" and names is not None:
+        held = names.held(argument.start_point[0] + 1, argument.start_point[1], key, _text(argument))
+        if held is not None:
+            if opaque is not None:
+                opaque.extend(held.names)
+            return held.spells or any(n in constants for n in held.names)
+    if opaque is not None:
+        opaque.extend(_last_identifier_py(argument))
+    return _spells_key_py(argument, key, constants)
 
 
 def _spells_key_py(argument: Node, key: str, constants: frozenset[str]) -> bool:

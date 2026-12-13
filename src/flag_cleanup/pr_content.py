@@ -39,7 +39,7 @@ from flag_cleanup.cross_file_keys import (
     LEFT_COMPETING,
     NAME_NOT_UNIQUE,
 )
-from flag_cleanup import go_emptied, go_handles
+from flag_cleanup import go_emptied, go_handles, go_store_defaults
 from flag_cleanup.mock_stubs import (
     DUPLICATE_TEST,
     FALSE_TITLE,
@@ -47,6 +47,7 @@ from flag_cleanup.mock_stubs import (
     FOLDED_TEST,
     GATE_NAMED,
     PINNED_PARAMETER,
+    PINNED_STUB,
     REBUILT,
     RENAMED_FOR_GATE,
     RENAMED_METHOD,
@@ -63,6 +64,7 @@ from flag_cleanup.mock_stubs import (
     COUNT_WORD,
 )
 from flag_cleanup.residue import Residue
+from flag_cleanup.removed_state_tests import REMOVED_STATE_MIXED_TEST, REMOVED_STATE_TEST
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.python_constant_function import COLLAPSED_FUNCTION
 from flag_cleanup.ruby_guard_methods import EMPTIED_KIND as EMPTIED_METHOD
@@ -72,7 +74,9 @@ from flag_cleanup.ts_readiness_gates import EDITED_COMMENT, KEPT_GUARD, NAMED_IN
 from flag_cleanup.ts_tests import REMOVED_DEFAULT, RENAMED_TEST
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
 from flag_cleanup.ts_hook_deps import EMPTIED_EFFECT
-from flag_cleanup.ts_tests import REMOVED_DEFAULT, RENAMED_TEST, STALE_TITLE, VACUOUS_ASSERTION
+from flag_cleanup.ts_tests import (
+    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_TITLE, VACUOUS_ASSERTION,
+)
 from flag_cleanup.urls import without_userinfo
 
 if TYPE_CHECKING:
@@ -218,6 +222,8 @@ REPORTED_BINDING_KINDS = frozenset(
         "changed constructor",
         "kept argument local",
         "failing assertion",
+        REMOVED_STATE_TEST,
+        REMOVED_STATE_MIXED_TEST,
         "constant guard",
         COLLAPSED_FUNCTION,
         EMPTIED_METHOD,
@@ -241,6 +247,8 @@ REPORTED_BINDING_KINDS = frozenset(
         RENAMED_TEST,
         VACUOUS_ASSERTION,
         STALE_TITLE,
+        IDENTICAL_TEST,
+        OFF_BRANCH_TEST,
         UNWRAPPED_PROVIDER,
         EMPTIED_EFFECT,
         REMOVED_DEFAULT,
@@ -328,7 +336,28 @@ def _bare_import_lines(bare_imports: list[tuple[str, str]]) -> list[str]:
     other module system: it is cut down to ``require("…");``, which keeps the
     load and binds nothing, so it is listed here too and the heading names
     whichever spellings the list holds.
+
+    A Go import a fold stranded is kept as a blank ``import _ "…"`` only when the
+    package's load was found to do work (:mod:`flag_cleanup.go_load_effects`), so
+    those get a callout of their own that says so.
     """
+    go = [(path, text) for path, text in bare_imports if text.startswith('import _ "')]
+    if go:
+        rest = [(path, text) for path, text in bare_imports if not text.startswith('import _ "')]
+        count = len(go)
+        noun = "import was" if count == 1 else "imports were"
+        return [
+            f"> **{count} Go {noun} kept as a blank `import _` so the package still "
+            "loads.** Nothing in the file uses the package any more, but Go runs a "
+            "package's `init` functions and `var` initializers whenever it is imported, "
+            "and this one's may do work: an `init`, or a `var` set by a call, in it or in "
+            "a package it imports. If this program does not need that work, delete the line:",
+            ">",
+            *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in go[:20]],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+            *_bare_import_lines(rest),
+        ]
     if not bare_imports:
         return []
     count = len(bare_imports)
@@ -716,6 +745,53 @@ def _failing_assertion_lines(failing: list[tuple[str, str]]) -> list[str]:
     ]
 
 
+def _removed_state_test_lines(deleted: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each test deleted because every assertion in it
+    became one that can only fail, or nothing."""
+    if not deleted:
+        return []
+    count = len(deleted)
+    noun = "test was" if count == 1 else "tests were"
+    return [
+        f"> **⚠️ {count} {noun} deleted.** Every assertion in "
+        f"{'it' if count == 1 else 'each'} checked a flag read this pull request "
+        "replaced with a literal, and the literal is the value the assertion rejects, "
+        f"so {'it' if count == 1 else 'each'} tested only the branch that was removed. "
+        "Nothing else in it asserted, and nothing it used was left unused. Check "
+        f"{'it' if count == 1 else 'each one'}:",
+        ">",
+        *[f"> - {_md_code(path)} — {_md_code(title)}" for path, title in deleted[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
+def _removed_state_mixed_test_lines(deleted: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each test deleted although it asserted other things
+    too, with the assertion of the flag's read that decided it, or nothing.
+    Each row's text is the title, a newline, then the assertions."""
+    if not deleted:
+        return []
+    count = len(deleted)
+    noun = "test was" if count == 1 else "tests were"
+    rows = []
+    for path, text in deleted[:20]:
+        title, _, quoted = text.partition("\n")
+        rows.append(f"> - {_md_code(path)} — {_md_code(title)}, which asserted {_md_code(quoted)}")
+    return [
+        f"> **⚠️ {count} {noun} deleted that asserted other things too.** "
+        f"{'It' if count == 1 else 'Each'} compared this flag's read with `true` or `false`, "
+        "and this pull request replaced the read with the literal that comparison rejects: "
+        f"{'the test' if count == 1 else 'each test'} ran in the state this pull request removes "
+        "(a stub or a setting put it there), so what else it asserted describes that state too. "
+        f"Check {'it' if count == 1 else 'each one'}:",
+        ">",
+        *rows,
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
 def _declared_call_lines(declared: list[tuple[str, str]]) -> list[str]:
     """The callout naming each discarded call deleted because its callee is
     listed in the customer's ``side-effect-free-calls`` input, or nothing."""
@@ -860,6 +936,29 @@ def _test_scaffolding_lines(vacuous: list[tuple[str, str]], titles: list[tuple[s
         lines += [f">   - {_md_code(path)}: {_md_code(text)}" for path, text in titles[:20]]
         if len(titles) > 20:
             lines.append(f">   - ...and {len(titles) - 20} more")
+    return [*lines, ""]
+
+
+def _identical_test_lines(identical: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each pair of kept tests this pull request left
+    doing exactly the same thing, or nothing."""
+    if not identical:
+        return []
+    count = len(identical)
+    lines = [
+        f"> **{count} pair{'' if count == 1 else 's'} of kept tests now do exactly the same "
+        f"thing.** This pull request took the flag's value out of "
+        f"{'one of them' if count == 1 else 'one of each pair'}, so one of the two tests "
+        "nothing the other does not. They were left as they are: neither, or both, pinned the "
+        "branch this pull request deleted, or the file stores a snapshot under each title. "
+        f"Delete or rewrite one of {'them' if count == 1 else 'each pair'}:",
+        ">",
+    ]
+    for path, text in identical[:20]:
+        title, _, sibling = text.partition("\n")
+        lines.append(f"> - {_md_code(path)}: {_md_code(title)}, the same as {_md_code(sibling)}")
+    if count > 20:
+        lines.append(f"> - ...and {count - 20} more")
     return [*lines, ""]
 
 
@@ -1708,6 +1807,30 @@ def _removed_default_lines(
     ]
 
 
+def _off_branch_test_lines(rows: list[tuple[str, str]], deleted: str) -> list[str]:
+    """The warning naming each kept test whose title says it tests the
+    deleted branch, which runs that branch, but which nothing proves fails
+    once it is gone, or nothing."""
+    if not rows:
+        return []
+    count = len(rows)
+    return [
+        f"> **⚠️ {count} kept test{'' if count == 1 else 's'} may still assert the {deleted} "
+        f"branch this pull request deleted.** {'It runs' if count == 1 else 'Each runs'} that "
+        "branch and its title says that is what it tests, but it was left as it is: nothing "
+        "beside it proves it fails (no test of the kept branch does the same thing up to an "
+        "opposite assertion), its title is one identifier with no spaces, whose words can as "
+        "well be a component's or a handler's name, or its file was not edited because a "
+        "comment elsewhere still names this flag. Delete or "
+        f"rewrite {'it' if count == 1 else 'each one'} "
+        "that fails:",
+        ">",
+        *[f"> - {_md_code(path)}: {_md_code(title)}" for path, title in rows[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
 def _renamed_test_lines(renamed: list[tuple[str, str, str]], kept: str) -> list[str]:
     """The callout naming each test title rewritten because it named the
     flag's KEPT state, old and new, or nothing."""
@@ -1808,6 +1931,16 @@ def _refusal_block(rows: tuple[tuple[str, int, str], ...], text: str) -> list[st
         *([f"> - ...and {len(rows) - 20}{'+' if len(rows) >= 500 else ''} more line(s)"] if len(rows) > 20 else []),
         "",
     ]
+
+
+def without_pinned(residue: Residue, test_doubles: tuple[tuple[str, str, str], ...]) -> Residue:
+    """``residue`` without the stubs this run kept answering the kept value
+    (``stub pinned to the kept value``): a read of the flag survives them, so
+    they are no dead setup, and the body lists them on their own."""
+    pinned = {text for _, kind, text in test_doubles if kind == PINNED_STUB}
+    if not pinned:
+        return residue
+    return replace(residue, stubbed=tuple(row for row in residue.stubbed if row[1] not in pinned))
 
 
 def _shown_rows(rows: tuple[tuple, ...], show) -> tuple[tuple, ...]:
@@ -1984,7 +2117,7 @@ def pr_body(
     entries = _shown_rows(entries, show)
     declined = _shown_rows(declined, show)
     test_doubles = _shown_rows(test_doubles, show)
-    residue = _shown_residue(residue, show)
+    residue = without_pinned(_shown_residue(residue, show), test_doubles)
     deleted_tests = _shown_rows(deleted_tests, show)
     wrappers = tuple(_shown_wrapper(wrapper, show) for wrapper in wrappers)
     left_in_place = _shown_rows(left_in_place, show)
@@ -2006,6 +2139,7 @@ def pr_body(
     kept, deleted = ("on", "off") if candidate.treatment else ("off", "on")
     renamed_tests = _renamed_tests(bindings)
     removed_defaults = _removed_defaults(bindings)
+    off_branch_tests = [(path, text) for path, kind, text in bindings if kind == OFF_BRANCH_TEST]
     inert_overrides = tuple(b for b in bindings if b[1] == INERT_OVERRIDE)
     code_key = config.code_key(candidate.key)
     flag_url = (
@@ -2459,6 +2593,12 @@ def pr_body(
     failing_assertions = [
         (path, text) for path, kind, text in bindings if kind == "failing assertion"
     ]
+    removed_state_tests = [
+        (path, text) for path, kind, text in bindings if kind == REMOVED_STATE_TEST
+    ]
+    removed_state_mixed_tests = [
+        (path, text) for path, kind, text in bindings if kind == REMOVED_STATE_MIXED_TEST
+    ]
     constant_guards = [
         (path, text) for path, kind, text in bindings if kind == "constant guard"
     ]
@@ -2534,6 +2674,9 @@ def pr_body(
     stale_titles = [
         (path, text) for path, kind, text in bindings if kind == STALE_TITLE
     ]
+    identical_tests = [
+        (path, text) for path, kind, text in bindings if kind == IDENTICAL_TEST
+    ]
     bindings = tuple(b for b in bindings if b[1] not in REPORTED_BINDING_KINDS)
     lines += _unread_parameter_lines(unread_parameters)
     lines += _unread_member_lines(
@@ -2559,7 +2702,10 @@ def pr_body(
         passthroughs[DELETED_PASSTHROUGH], passthroughs[KEPT_PASSTHROUGH], passthroughs[NAMED_PASSTHROUGH]
     )
     lines += _failing_assertion_lines(failing_assertions)
+    lines += _removed_state_test_lines(removed_state_tests)
+    lines += _removed_state_mixed_test_lines(removed_state_mixed_tests)
     lines += _test_scaffolding_lines(vacuous_assertions, stale_titles)
+    lines += _identical_test_lines(identical_tests)
     lines += _constant_guard_lines(constant_guards)
     lines += _collapsed_function_lines(
         [(path, text) for path, kind, text in bindings if kind == COLLAPSED_FUNCTION]
@@ -2758,6 +2904,7 @@ def pr_body(
     own_tests = [(path, text) for path, kind, text in test_doubles if kind == OWN_TEST]
     emptied_suites = [(path, text) for path, kind, text in test_doubles if kind == EMPTIED_SUITE]
     pinned = [(path, text) for path, kind, text in test_doubles if kind == PINNED_PARAMETER]
+    pinned_stubs = [(path, text) for path, kind, text in test_doubles if kind == PINNED_STUB]
     phases = [(path, text) for path, kind, text in test_doubles if kind == TEST_PHASE]
     rows = [(path, text) for path, kind, text in test_doubles if kind == TEST_ROWS]
     rebuilt = [(path, text) for path, kind, text in test_doubles if kind == REBUILT]
@@ -2842,6 +2989,23 @@ def pr_body(
             "the setter:",
             ">",
             *[f"> - {_md_code(path)} — {_md_code(text)}" for path, text in setter_tests[:20]],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    unset_default = [path for path, kind, _ in test_doubles if kind == go_store_defaults.UNSET_DEFAULT]
+    if unset_default:
+        count = len(unset_default)
+        noun = "This test package" if count == 1 else "These test packages"
+        lines += [
+            f"> **⚠️ Tests that never set `{candidate.key}` may now fail.** The in-memory "
+            "flag store answers `false` for a flag a test never set, and `false` was the "
+            "removed value: a test that builds the store without setting this flag ran the "
+            "branch this pull request deletes, and now runs the kept one. Which tests reach a "
+            f"read of the flag cannot be told from the code alone, so none was changed. {noun} "
+            "may build a store this run could not prove is set to `true` for every id "
+            "before it is read; check their tests before merging:",
+            ">",
+            *[f"> - {_md_code(path)}" for path in unset_default[:20]],
             *([f"> - ...and {count - 20} more"] if count > 20 else []),
             "",
         ]
@@ -3079,6 +3243,20 @@ def pr_body(
             *([f"> - ...and {count - 20} more"] if count > 20 else []),
             "",
         ]
+    if pinned_stubs:
+        count = len(pinned_stubs)
+        noun = "stub was" if count == 1 else "stubs were"
+        lines += [
+            f"> **{count} test {noun} kept, answering `{'true' if candidate.treatment else 'false'}`.** "
+            "Code this pull request does not rewrite still reads the flag, and a test may reach it "
+            "through the same test double, so each stub of the read now answers the value every "
+            "read this pull request removed was replaced with. Delete them once nothing reads the "
+            "flag:",
+            ">",
+            *[f"> - {_md_code(path)} — {_md_code(text)}" for path, text in pinned_stubs[:20]],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
     if trivial:
         count = len(trivial)
         noun = "assertion was" if count == 1 else "assertions were"
@@ -3220,6 +3398,7 @@ def pr_body(
             *([f"> - ...and {count - 20} more"] if count > 20 else []),
             "",
         ]
+    lines += _off_branch_test_lines(off_branch_tests, deleted)
     lines += _removed_default_lines(removed_defaults, kept, deleted, bool(deleted_tests))
     lines += _inert_override_lines(inert_overrides, kept, deleted)
     lines += _renamed_test_lines(renamed_tests, kept)
@@ -3290,7 +3469,7 @@ _WRAPPER_NOTES = ("sibling", "shared", "doc-reference", "residue", "residue-kept
 _TRIVIAL_ASSERTION = "assertion"
 #: Test-double removal kinds that are not a mock line.
 _NOT_MOCK_LINES = (
-    TEST, SETTER_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
+    go_store_defaults.UNSET_DEFAULT, TEST, SETTER_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, PINNED_STUB, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
     FALSE_TITLE, THEORY_FACT, COUNT_WORD, RENAMED_METHOD, RENAMED_FOR_GATE, GATE_NAMED, DUPLICATE_TEST, FOLDED_TEST,
 )
 
@@ -3761,6 +3940,7 @@ def note_family_doubles(test_doubles: tuple[tuple[str, str, str], ...]) -> None:
     own_tests = [(p, t) for p, kind, t in test_doubles if kind == OWN_TEST]
     emptied_suites = [(p, t) for p, kind, t in test_doubles if kind == EMPTIED_SUITE]
     pinned = [(p, t) for p, kind, t in test_doubles if kind == PINNED_PARAMETER]
+    pinned_stubs = [(p, t) for p, kind, t in test_doubles if kind == PINNED_STUB]
     phases = [(p, t) for p, kind, t in test_doubles if kind == TEST_PHASE]
     rows = [(p, t) for p, kind, t in test_doubles if kind == TEST_ROWS]
     rebuilt = [(p, t) for p, kind, t in test_doubles if kind == REBUILT]
@@ -3771,6 +3951,16 @@ def note_family_doubles(test_doubles: tuple[tuple[str, str, str], ...]) -> None:
     gate_named = [(p, t) for p, kind, t in test_doubles if kind == GATE_NAMED]
     duplicates = [(p, t) for p, kind, t in test_doubles if kind == DUPLICATE_TEST]
     folded = [(p, t) for p, kind, t in test_doubles if kind == FOLDED_TEST]
+    unset_default = [p for p, kind, _ in test_doubles if kind == go_store_defaults.UNSET_DEFAULT]
+    if unset_default:
+        logger.warning(
+            "%d test package%s may build the in-memory flag store without setting this flag, "
+            "and so read its unset answer `false`, which was the removed value: tests there "
+            "may now fail; check them before merging: %s",
+            len(unset_default),
+            "" if len(unset_default) == 1 else "s",
+            ", ".join(unset_default[:20]) + (f" and {len(unset_default) - 20} more" if len(unset_default) > 20 else ""),
+        )
     if folded:
         logger.warning(
             "%d cut-down test%s folded into a sibling: %s",
@@ -3862,6 +4052,13 @@ def note_family_doubles(test_doubles: tuple[tuple[str, str, str], ...]) -> None:
             len(own_tests),
             "" if len(own_tests) == 1 else "s",
             "; ".join(f"{p}: {_one_line(t)}" for p, t in own_tests),
+        )
+    if pinned_stubs:
+        logger.warning(
+            "%d stub%s of the read kept answering the kept value, since a read of the flag survives: %s",
+            len(pinned_stubs),
+            "" if len(pinned_stubs) == 1 else "s",
+            "; ".join(f"{p}: {_one_line(t)}" for p, t in pinned_stubs),
         )
     if pinned:
         logger.warning(

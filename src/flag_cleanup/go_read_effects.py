@@ -45,12 +45,12 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from tree_sitter import Node
 
-from flag_cleanup import discarded_calls, go_handle_reads, go_predeclared, mock_stubs
+from flag_cleanup import discarded_calls, go_handle_reads, go_predeclared, go_pure_calls, mock_stubs
 from flag_cleanup.syntax import _parse, _walk
 
 KIND = "kept receiver or argument"
@@ -305,7 +305,10 @@ def _is_basic_conversion(call: Node, shadowed: frozenset[str], inert: frozenset[
     )
 
 
-def does_work(node: Node, shadowed: frozenset[str] = frozenset(), inert: frozenset[str] = frozenset()) -> bool:
+def does_work(
+    node: Node, shadowed: frozenset[str] = frozenset(), inert: frozenset[str] = frozenset(),
+    pure: Callable[[Node], bool] | None = None,
+) -> bool:
     """Whether evaluating ``node`` calls something or receives from a channel.
     A function literal's body is not evaluated there; calling one is. A builtin
     that can be constant (``len``, ``unsafe.Sizeof``, …), a one-argument
@@ -317,7 +320,8 @@ def does_work(node: Node, shadowed: frozenset[str] = frozenset(), inert: frozens
     usually the point of writing it, and ``_ = x.(T)`` keeps that. An index
     expression does not (``xs[i]``, ``m[k]``): it can only panic by accident, a map
     cannot be told from a slice without types, and the single-value fold has always
-    dropped it."""
+    dropped it. A call ``pure`` proves to only read (:mod:`flag_cleanup.go_pure_calls`)
+    does no work of its own either; its receiver and arguments still count."""
     stack = [node]
     while stack:
         current = stack.pop()
@@ -326,6 +330,7 @@ def does_work(node: Node, shadowed: frozenset[str] = frozenset(), inert: frozens
             and not _is_constant_builtin(current, shadowed)
             and not _is_basic_conversion(current, shadowed, inert)
             and not _is_inert_stdlib_call(current, inert)
+            and not (pure is not None and pure(current))
         ):
             return True
         if current.type == "type_conversion_expression":
@@ -592,7 +597,9 @@ def _holds_float_shift(node: Node) -> bool:
     return False
 
 
-def _kept_nodes(node: Node, shadowed: frozenset[str], inert: frozenset[str]) -> list[Node]:
+def _kept_nodes(
+    node: Node, shadowed: frozenset[str], inert: frozenset[str], pure: Callable[[Node], bool] | None = None
+) -> list[Node]:
     """What of an argument that does work is written as ``_ = <it>``: the argument
     itself, or, when it holds a float shift, only the operands that do work, in
     evaluation order (the shift's constant operand runs nothing)."""
@@ -600,15 +607,22 @@ def _kept_nodes(node: Node, shadowed: frozenset[str], inert: frozenset[str]) -> 
         return [node]
     if _float_shift(node):
         right = node.child_by_field_name("right")
-        return _kept_nodes(right, shadowed, inert) if right is not None and does_work(right, shadowed, inert) else []
+        return (
+            _kept_nodes(right, shadowed, inert, pure)
+            if right is not None and does_work(right, shadowed, inert, pure)
+            else []
+        )
     parts: list[Node] = []
     for child in _named(node):
-        if does_work(child, shadowed, inert):
-            parts.extend(_kept_nodes(child, shadowed, inert))
+        if does_work(child, shadowed, inert, pure):
+            parts.extend(_kept_nodes(child, shadowed, inert, pure))
     return parts
 
 
-def _working_parts(call: Node, shadowed: frozenset[str], inert: frozenset[str] = frozenset()) -> list[Node]:
+def _working_parts(
+    call: Node, shadowed: frozenset[str], inert: frozenset[str] = frozenset(),
+    pure: Callable[[Node], bool] | None = None,
+) -> list[Node]:
     """The receiver and arguments of ``call`` that do work, in evaluation order.
     A spread argument (``opts()...``) is its operand.
 
@@ -622,14 +636,14 @@ def _working_parts(call: Node, shadowed: frozenset[str], inert: frozenset[str] =
     if function is not None and function.type == "selector_expression":
         operand = function.child_by_field_name("operand")
         if operand is not None:
-            if does_work(operand, shadowed, inert):
+            if does_work(operand, shadowed, inert, pure):
                 parts.append(operand)
             elif operand.type == "call_expression" and _is_inert_stdlib_call(operand, inert):
                 inert_calls.append(operand)
     arguments = call.child_by_field_name("arguments")
     for argument in (c for c in (arguments.named_children if arguments is not None else []) if c.type != "comment"):
-        if does_work(argument, shadowed, inert):
-            parts.extend(_kept_nodes(_operand(argument), shadowed, inert))
+        if does_work(argument, shadowed, inert, pure):
+            parts.extend(_kept_nodes(_operand(argument), shadowed, inert, pure))
         elif _operand(argument).type == "call_expression" and _is_inert_stdlib_call(_operand(argument), inert):
             inert_calls.append(_operand(argument))
     if not parts:
@@ -641,14 +655,21 @@ def _left_of(parent: Node, child: Node) -> list[Node]:
     return [c for c in parent.children if c.end_byte <= child.start_byte]
 
 
-def _statement(call: Node, shadowed: frozenset[str], inert: frozenset[str] = frozenset()) -> Node | str:
-    """The statement the kept expressions go in front of, or why there is none."""
+def _statement(
+    call: Node, shadowed: frozenset[str], inert: frozenset[str] = frozenset(),
+    pure: Callable[[Node], bool] | None = None, until: Node | None = None,
+) -> Node | str:
+    """The statement the kept expressions go in front of, or why there is none.
+    With ``until``, the walk stops at that ancestor and answers it: whether the
+    read runs first and unconditionally within it."""
 
     def does_work(node: Node | None) -> bool:
-        return node is not None and _does_work(node, shadowed, inert)
+        return node is not None and _does_work(node, shadowed, inert, pure)
 
     child, parent = call, call.parent
     while parent is not None:
+        if until is not None and child.id == until.id:
+            return until
         kind = parent.type
         if kind in _BODIES:
             if child.type not in _STATEMENTS:
@@ -719,6 +740,11 @@ def _is_bare(statement: Node, call: Node) -> bool:
     return len(inner) == 1 and inner[0].id == call.id
 
 
+def _discarded(call: Node) -> bool:
+    """Whether ``call`` is all of an expression statement."""
+    return call.parent is not None and _is_bare(call.parent, call)
+
+
 def _line_ends_after(data: bytes, node: Node) -> bool:
     """Nothing but blanks or a ``//`` comment follows ``node`` on its line."""
     end = data.find(b"\n", node.end_byte)
@@ -757,11 +783,13 @@ def _inner_comments(statement: Node, parts: list[Node]) -> tuple[str, ...]:
 
 def scan(
     source: str, flag_key: str, accessors: Iterable[str], spellings: Iterable[str] = (),
-    package: frozenset[str] = frozenset(),
+    package: frozenset[str] = frozenset(), checker: go_pure_calls.Checker | None = None,
+    path: str | None = None,
 ) -> tuple[list[_Hoist], list[_Declined]]:
     """The reads of ``source`` whose work this pass keeps, and the ones it cannot.
     ``package`` names the builtins another file of the package redeclares
-    (:func:`package_shadows`)."""
+    (:func:`package_shadows`); ``checker`` proves calls of the file ``path``
+    into the checkout pure (:mod:`flag_cleanup.go_pure_calls`)."""
     spellings = frozenset(spellings)
     if flag_key not in source and not any(s in source for s in spellings):
         return [], []
@@ -770,15 +798,19 @@ def scan(
     root = _parse(source, "go")
     shadowed = shadowed_names(root) | package
     inert = inert_packages(root) | inert_types(root)
+    pure = None if checker is None else checker.predicate(path, root, source)
     hoists: list[_Hoist] = []
     declines: list[_Declined] = []
     for node in _walk(root):
         if node.type != "call_expression" or not _is_read(node, flag_key, readers, spellings):
             continue
-        parts = _working_parts(node, shadowed, inert)
+        # A discarded read is only ever deleted by this pass (its statement
+        # replaced by the kept lines); the engine declines one that holds any
+        # call. So there every call is kept as before, proven or not.
+        parts = _working_parts(node, shadowed, inert, None if _discarded(node) else pure)
         if not parts:
             continue
-        statement = _statement(node, shadowed, inert)
+        statement = _statement(node, shadowed, inert, pure)
         texts = [kept_text(p, data) for p in parts]
         if isinstance(statement, str):
             declines.append(_Declined(node, statement))
@@ -812,6 +844,190 @@ def scan(
     return kept, declines
 
 
+#: How many times :func:`_nest` splits one file: each split moves one read out of
+#: the right of an ``&&``, and an ``if`` with several such reads takes one per pass.
+_NEST_PASSES = 8
+#: Tokens whose text a re-indent would change: a raw string or a comment over
+#: several lines.
+_VERBATIM = frozenset({"raw_string_literal", "comment", "interpreted_string_literal"})
+
+
+def _conjuncts(node: Node) -> list[Node]:
+    """The operands of an ``&&`` chain, left to right, through the parentheses
+    around one. ``a && b && c`` runs each in turn and stops at the first false one,
+    whatever its grouping."""
+    if node.type == "binary_expression" and _operator(node) == "&&":
+        left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+        if left is not None and right is not None:
+            return _conjuncts(left) + _conjuncts(right)
+    if node.type == "parenthesized_expression":
+        inner = _named(node)
+        if len(inner) == 1 and inner[0].type == "binary_expression" and _operator(inner[0]) == "&&":
+            return _conjuncts(inner[0])
+    return [node]
+
+
+def _needs_parentheses(node: Node) -> bool:
+    """go/printer's ``stripParens``: a condition keeps its parentheses when they
+    hold a composite literal of a named type outside any inner parentheses
+    (``if (x == T{}) {``, where ``T{`` would open the body)."""
+    stack = list(_named(node))
+    while stack:
+        current = stack.pop()
+        if current.type == "parenthesized_expression":
+            continue
+        if current.type == "composite_literal":
+            kind = current.child_by_field_name("type")
+            if kind is not None and kind.type in ("type_identifier", "qualified_type"):
+                return True
+            continue
+        stack.extend(current.named_children)
+    return False
+
+
+def _alone(texts: list[str]) -> str | None:
+    """``texts`` joined by ``&&`` as gofmt writes them as an ``if`` condition: as
+    the right of ``_ =`` (go/printer gives both depth 1), less one pair of
+    parentheses around the whole, which gofmt strips from a condition."""
+    source = f"package p\n\nvar _ = {' && '.join(texts)}\n"
+    root = _parse(source, "go")
+    if any(n.is_error or n.is_missing for n in _walk(root)):
+        return None
+    spec = next((n for n in _walk(root) if n.type == "var_spec"), None)
+    value = None if spec is None else spec.child_by_field_name("value")
+    items = [] if value is None else _named(value)
+    if len(items) != 1:
+        return None
+    node = items[0]
+    while node.type == "parenthesized_expression" and len(_named(node)) == 1 and not _needs_parentheses(node):
+        node = _named(node)[0]
+    return kept_text(node, source.encode("utf-8"))
+
+
+def _split(
+    call: Node, data: bytes, shadowed: frozenset[str], inert: frozenset[str],
+    pure: Callable[[Node], bool] | None,
+) -> tuple[Node, list[tuple[int, int, bytes]]] | None:
+    """The edits that nest ``if c1 && … && ck && … && cn { body }`` (the read in
+    ``ck``, ``k > 1``, no ``else``) as ``if c1 && … { if ck && … { body } }``: the
+    same program, since the outer ``if`` runs the inner one exactly when its
+    conditions hold, and nothing else. In the inner ``if`` the read runs first and
+    unconditionally, so its work can be kept in front of it, inside the outer one.
+    ``None`` when the read is in no such ``if``, or the split cannot be written as
+    gofmt would."""
+    child, parent = call, call.parent
+    while parent is not None and parent.type != "if_statement":
+        if parent.type in _BODIES or parent.type in ("func_literal", "source_file"):
+            return None
+        child, parent = parent, parent.parent
+    if parent is None:
+        return None
+    statement = parent
+    condition = statement.child_by_field_name("condition")
+    block = statement.child_by_field_name("consequence")
+    if (
+        condition is None or block is None or condition.id != child.id
+        or statement.child_by_field_name("alternative") is not None
+    ):
+        return None
+    if b"\n" in condition.text or any(n.type == "comment" for n in _walk(condition)):
+        return None
+    conjuncts = _conjuncts(condition)
+    k = next(
+        (i for i, c in enumerate(conjuncts) if c.start_byte <= call.start_byte and call.end_byte <= c.end_byte), 0
+    )
+    if k == 0:
+        return None
+    # The read must run first and unconditionally within its conjunct, which is
+    # where it runs within the inner `if`.
+    if isinstance(_statement(call, shadowed, inert, pure, until=conjuncts[k]), str):
+        return None
+    left = _alone([_text(c) for c in conjuncts[:k]])
+    right = _alone([_text(c) for c in conjuncts[k:]])
+    if left is None or right is None:
+        return None
+    close = block.children[-1] if block.children else None
+    if close is None or close.type != "}" or b"\n" not in block.text or not _starts_its_line(data, close):
+        return None
+    if any(n.type in _VERBATIM and b"\n" in n.text for n in _walk(block)):
+        return None
+    line = data.rfind(b"\n", 0, statement.start_byte) + 1
+    rest = data[line:]
+    indent = rest[:len(rest) - len(rest.lstrip(b" \t"))]
+    if indent.strip(b"\t") != b"":
+        return None
+    newline = _newline_of(data, statement).encode("utf-8")
+    edits = [
+        (condition.start_byte, condition.end_byte,
+         f"{left} {{".encode("utf-8") + newline + indent + b"\tif " + right.encode("utf-8")),
+    ]
+    start = data.find(b"\n", block.start_byte) + 1
+    while 0 < start <= close.start_byte:
+        end = data.find(b"\n", start)
+        end = len(data) if end == -1 else end
+        if data[start:end].strip(b" \t\r"):
+            edits.append((start, start, b"\t"))
+        start = end + 1
+    edits.append((block.end_byte, block.end_byte, newline + indent + b"}"))
+    return statement, edits
+
+
+def _nest_once(
+    source: str, flag_key: str, accessors: Iterable[str], spellings: frozenset[str], package: frozenset[str],
+    checker: go_pure_calls.Checker | None, path: str | None,
+) -> str:
+    readers = go_handle_reads.readers_of(accessors)
+    data = source.encode("utf-8")
+    root = _parse(source, "go")
+    shadowed = shadowed_names(root) | package
+    inert = inert_packages(root) | inert_types(root)
+    pure = None if checker is None else checker.predicate(path, root, source)
+    chosen: list[tuple[Node, list[tuple[int, int, bytes]]]] = []
+    for node in _walk(root):
+        if node.type != "call_expression" or not _is_read(node, flag_key, readers, spellings):
+            continue
+        parts = _working_parts(node, shadowed, inert, pure)
+        if not parts or not isinstance(_statement(node, shadowed, inert, pure), str):
+            continue
+        if any(b"\n" in p.text for p in parts) or any(kept_text(p, data) is None for p in parts):
+            continue
+        found = _split(node, data, shadowed, inert, pure)
+        if found is None:
+            continue
+        statement, _ = found
+        # One split per `if` per pass, and none inside another's body: the
+        # outer one re-indents it.
+        if any(s.start_byte <= statement.start_byte and statement.end_byte <= s.end_byte
+               or statement.start_byte <= s.start_byte and s.end_byte <= statement.end_byte for s, _ in chosen):
+            continue
+        chosen.append(found)
+    if not chosen:
+        return source
+    for start, end, text in sorted((e for _, edits in chosen for e in edits), key=lambda e: (e[0], e[1]), reverse=True):
+        data = data[:start] + text + data[end:]
+    return data.decode("utf-8")
+
+
+def _nest(
+    source: str, flag_key: str, accessors: Iterable[str], spellings: Iterable[str] = (),
+    package: frozenset[str] = frozenset(), checker: go_pure_calls.Checker | None = None,
+    path: str | None = None,
+) -> str:
+    """``source`` with each ``if`` whose condition holds a read that does work on
+    the right of an ``&&`` nested in two (:func:`_split`), so that the read runs
+    first in the inner one; a nesting that does not parse is not written."""
+    spellings = frozenset(spellings)
+    if flag_key not in source and not any(s in source for s in spellings):
+        return source
+    accessors = tuple(accessors)
+    for _ in range(_NEST_PASSES):
+        nested = _nest_once(source, flag_key, accessors, spellings, package, checker, path)
+        if nested == source or _errors(nested) > _errors(source):
+            return source
+        source = nested
+    return source
+
+
 def _reason(call: Node, why: str) -> str:
     return (
         f"the read `{_flat(_text(call))}` evaluates a receiver or argument that does work, "
@@ -821,21 +1037,25 @@ def _reason(call: Node, why: str) -> str:
 
 def rewrite(
     source: str, flag_key: str, accessors: Iterable[str], spellings: Iterable[str] = (),
-    package: frozenset[str] = frozenset(),
+    package: frozenset[str] = frozenset(), checker: go_pure_calls.Checker | None = None,
+    path: str | None = None,
 ) -> tuple[str, list[str]]:
     """``(rewritten source, the texts of the reads whose work was kept)``."""
-    text, calls, _ = _rewrite(source, flag_key, accessors, spellings, package)
+    text, calls, _ = _rewrite(source, flag_key, accessors, spellings, package, checker, path)
     return text, calls
 
 
 def _rewrite(
     source: str, flag_key: str, accessors: Iterable[str], spellings: Iterable[str] = (),
-    package: frozenset[str] = frozenset(),
+    package: frozenset[str] = frozenset(), checker: go_pure_calls.Checker | None = None,
+    path: str | None = None,
 ) -> tuple[str, list[str], bool]:
     """:func:`rewrite`, and whether a discarded read was replaced outright."""
-    hoists, _ = scan(source, flag_key, accessors, spellings, package)
+    nested = _nest(source, flag_key, accessors, spellings, package, checker, path)
+    hoists, _ = scan(nested, flag_key, accessors, spellings, package, checker, path)
     if not hoists:
         return source, [], False
+    source = nested
     data = source.encode("utf-8")
     edits: list[tuple[int, int, bytes]] = []
     for hoist in hoists:
@@ -867,6 +1087,8 @@ class Prepass(mock_stubs.Prepass):
     #: Per file, the ``_ = <call>`` statements this pass wrote, so the pull
     #: request can tell them from a stranded local that was kept as a discard.
     kept_lines: dict[str, list[str]] = field(default_factory=dict)
+    #: Proves calls into the checkout pure, once per run, for this pass and its gate.
+    purity: go_pure_calls.Checker | None = None
 
     def spellings(self, path: str) -> frozenset[str]:
         return self.names | self.key_texts.get(path, frozenset())
@@ -883,8 +1105,10 @@ class Prepass(mock_stubs.Prepass):
             spellings = self.spellings(path)
             if not _mentions(source, self.flag_key, spellings):
                 continue
+            if self.purity is None:
+                self.purity = go_pure_calls.Checker(self.repo_dir)
             resolved, calls, bare = _rewrite(
-                source, self.flag_key, self.accessors, spellings, package_shadows(path, source)
+                source, self.flag_key, self.accessors, spellings, package_shadows(path, source), self.purity, path
             )
             if not calls:
                 continue
@@ -915,6 +1139,7 @@ def refusal_reason(
     content: str,
     flag_key: str,
     accessors: Iterable[str],
+    repo_dir: str | None = None,
 ) -> str | None:
     """Why ``content`` (``path``'s result, from ``baseline``, what the engine
     saw) is refused: a read that does work was folded without its work kept,
@@ -933,7 +1158,8 @@ def refusal_reason(
                 "were kept, so they would run twice"
             )
     package = package_shadows(path, baseline) if _mentions(baseline, flag_key, spellings) else frozenset()
-    hoists, declines = scan(baseline, flag_key, accessors, spellings, package)
+    checker = next((p.purity for p in mine if p.purity is not None), None) or go_pure_calls.Checker(repo_dir)
+    hoists, declines = scan(baseline, flag_key, accessors, spellings, package, checker, path)
     found = [(h.call, "it was not rewritten before the fold") for h in hoists]
     found += [(d.call, d.reason) for d in declines]
     unclaimed = list(kept)

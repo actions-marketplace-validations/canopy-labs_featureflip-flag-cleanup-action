@@ -36,6 +36,8 @@ _UNREACHABLE_RULES = frozenset(
         "delete_statement_after_return",
         "delete_statement_after_returning_block",
         "delete_statement_after_terminating_switch",
+        "delete_statement_after_terminating_select",
+        "delete_statement_after_terminating_type_switch",
     }
 )
 

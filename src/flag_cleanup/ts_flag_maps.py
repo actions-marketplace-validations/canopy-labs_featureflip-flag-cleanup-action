@@ -138,12 +138,22 @@ def whitelisted(sub: Node) -> bool:
 
 def is_flag_map_read(index: Node, flag_maps: Iterable[str] | None = None) -> bool:
     """Whether ``index`` (a string literal or identifier) is the index of a
-    ``flags[KEY]`` read the rules fold, for a map listed in ``flag_maps``."""
+    ``flags[KEY]`` read the rules fold, or (a property identifier) the
+    property of a ``flags.KEY`` read they fold, for a map listed in
+    ``flag_maps``."""
     listed = _declared if flag_maps is None else frozenset(flag_maps)
     sub = index.parent
-    if sub is None or sub.type != "subscript_expression" or not listed:
+    if sub is None or not listed:
         return False
-    idx = sub.child_by_field_name("index")
+    if index.type == "property_identifier":
+        if sub.type != "member_expression":
+            return False
+        field = "property"
+    elif sub.type == "subscript_expression":
+        field = "index"
+    else:
+        return False
+    idx = sub.child_by_field_name(field)
     if idx is None or idx.id != index.id:
         return False
     name = _map_name(sub.child_by_field_name("object"))
@@ -276,9 +286,20 @@ def _read(path: str) -> str | None:
         return None
 
 
-def has_read(paths: Iterable[str], flag_key: str, flag_maps: Iterable[str] | None = None) -> bool:
-    """Whether some file of ``paths`` holds a read of ``<map>[KEY]`` the rules fold."""
+def has_read(
+    paths: Iterable[str], flag_key: str, flag_maps: Iterable[str] | None = None, *, folded_only: bool = True
+) -> bool:
+    """Whether some file of ``paths`` holds a read of ``<map>[KEY]`` (or
+    ``<map>.KEY``) the rules fold. With ``folded_only`` False, a read of the
+    key through a listed map in ANY position counts, folded or not: one the
+    rules leave (``Boolean(toggles.KEY)``) still reads the flag, so the run
+    must account for the key rather than report that nothing matched."""
     from flag_cleanup import ts_syntax
+
+    def counts(key: Node) -> bool:
+        if folded_only:
+            return is_flag_map_read(key, listed)
+        return _ends_in(key.parent.child_by_field_name("object")) in listed
 
     listed = _declared if flag_maps is None else frozenset(flag_maps)
     for path in paths:
@@ -288,11 +309,14 @@ def has_read(paths: Iterable[str], flag_key: str, flag_maps: Iterable[str] | Non
         root = ts_syntax._parse(source, _language(path))
         consts = _key_constants(root, flag_key)
         for node in [root, *_descendants(root)]:
-            if node.type != "subscript_expression":
-                continue
-            index = node.child_by_field_name("index")
-            if _is_key(index, flag_key, consts) and is_flag_map_read(index, listed):
-                return True
+            if node.type == "subscript_expression":
+                index = node.child_by_field_name("index")
+                if _is_key(index, flag_key, consts) and counts(index):
+                    return True
+            elif node.type == "member_expression":
+                prop = node.child_by_field_name("property")
+                if prop is not None and prop.type == "property_identifier" and _text(prop) == flag_key and counts(prop):
+                    return True
     return False
 
 
@@ -782,7 +806,8 @@ def survivors(checkout_roots: str | Iterable[str], flag_key: str) -> Mapping[str
                 continue
             found[path] = (
                 f"line {line}: the key is still spelled here after the fold, so something besides "
-                "the folded reads of a `flag-maps` map may use it"
+                "the folded reads of a `flag-maps` map may use it (a read in a position the run does "
+                "not fold, a write, another reader)"
             )
     return found
 
@@ -833,6 +858,16 @@ def _spelling_reason(node: Node, flag_key: str, consts: frozenset[str]) -> str |
     if node.type == "identifier":
         if _text(node) not in consts:
             return None
+    elif node.type == "property_identifier":
+        # `{ KEY: v }`: the key spelled as a plain property name.
+        parent = node.parent
+        key = parent.child_by_field_name("key") if parent is not None and parent.type == "pair" else None
+        if _text(node) != flag_key or key is None or key.id != node.id:
+            return None
+        return "an object holds the key as a property"
+    elif node.type == "shorthand_property_identifier":
+        # `{ KEY }`: the same, its value a name.
+        return "an object holds the key as a property" if _text(node) == flag_key else None
     elif node.type != "string" or _string_value(node) != flag_key:
         return None
     parent = node.parent
@@ -920,6 +955,14 @@ def _file_reason(root: Node, flag_key: str, consts: frozenset[str], listed: froz
                     return (
                         f"line {line}: `{name}[…]` {how} with a key the run cannot read, so it may be the flag's"
                     )
+        elif node.type == "member_expression":
+            # `flags.KEY`: the member form of `flags["KEY"]`.
+            name = _ends_in(node.child_by_field_name("object"))
+            prop = node.child_by_field_name("property")
+            if name in maps and prop is not None and _text(prop) == flag_key and not is_flag_map_read(prop, listed):
+                how = _use(_climb(node))
+                if how is not None:
+                    return f"line {line}: `{name}.{flag_key}` {how}, so `{name}` is not a read-only flag map"
         elif node.type == "call_expression":
             fn = node.child_by_field_name("function")
             args = node.child_by_field_name("arguments")
@@ -938,7 +981,7 @@ def _file_reason(root: Node, flag_key: str, consts: frozenset[str], listed: froz
                 and _holds_key(value, flag_key, consts)
             ):
                 return f"line {line}: `{_text(name_node)}` is bound to a value that holds the flag's key"
-        if node.type in ("string", "identifier"):
+        if node.type in ("string", "identifier", "property_identifier", "shorthand_property_identifier"):
             why = _spelling_reason(node, flag_key, consts)
             if why is not None:
                 return f"line {line}: {why}, which a `flag-maps` fold cannot account for"

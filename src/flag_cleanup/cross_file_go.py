@@ -43,6 +43,7 @@ package-level name of the package counts, whatever it holds.
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from tree_sitter import Node
@@ -208,6 +209,68 @@ class _Target:
         if self.import_path is None or reader.module is None:
             return False
         return go_module.resolve(imported, reader.module, reader.stop) == self.directory
+
+
+
+def _described(
+    refusal: xk.Refusal, node: Node, accessors: frozenset[str], path: str, source: str, repo_dir: str
+) -> xk.Refusal:
+    """``refusal`` with the key's text when ``node`` (``NAME`` or ``pkg.NAME``) is in the
+    argument a read takes its key at, of a testify stub or call assertion of that read on
+    a testify mock: ``m.On("IsEnabled", ctx, pkg.NAME)``, ``m.AssertCalled(t, "IsEnabled",
+    ctx, pkg.NAME)``. The method is named in a string, so no rule folds the line: the
+    test-double pass (:func:`flag_cleanup.mock_stubs.resolve`) is handed the file by this
+    text, resolves the stubs it can decide, and the run refuses at any left
+    (:func:`flag_cleanup.go_testify.left`). A key at another argument describes no read of
+    it; a receiver no testify mock records nothing (``bus.On("IsEnabled", …)``)."""
+    from flag_cleanup import go_handle_reads, go_testify
+
+    if refusal.reason != xk.NOT_A_READ:
+        return refusal
+    access = node.parent if node.parent is not None and node.parent.type == "selector_expression" else node
+    child, ancestor = access, access.parent
+    while ancestor is not None:
+        if ancestor.type == "argument_list" and ancestor.parent is not None:
+            described = go_testify.method_call(ancestor.parent)
+            if described is not None:
+                break
+        if ancestor.type in ("function_declaration", "method_declaration", "source_file"):
+            return refusal
+        child, ancestor = ancestor, ancestor.parent
+    else:
+        return refusal
+    receiver, method, after = described
+    index = next((i for i, a in enumerate(after) if a.id == child.id), None)
+    if index is None:
+        return refusal  # the method's own name, or `t`
+    if not any(method in names for at, names in go_handle_reads.readers_of(tuple(accessors)).items() if at == index):
+        return refusal
+    if not go_testify.is_mock(receiver, path, source, repo_dir):
+        return refusal
+    return replace(refusal, described=_text(access))
+
+
+def _store_described(refusal: xk.Refusal, node: Node) -> xk.Refusal:
+    """``refusal`` with the key's text when ``node`` sits in the arguments of a call of a
+    setter method of an in-memory store the key proof accepted for this flag
+    (:func:`flag_cleanup.go_setters.store_methods`), on any receiver: the test-double pass
+    is handed the file by this text, takes the pins it can decide, and the run refuses at
+    any left (:func:`flag_cleanup.go_setters.left_store_pins`)."""
+    if refusal.reason != xk.NOT_A_READ or refusal.described:
+        return refusal
+    names = go_setters.store_members()
+    if not names:
+        return refusal
+    access = node.parent if node.parent is not None and node.parent.type == "selector_expression" else node
+    ancestor = access.parent
+    while ancestor is not None and ancestor.type not in ("function_declaration", "method_declaration", "func_literal", "source_file"):
+        if ancestor.type == "argument_list" and ancestor.parent is not None and ancestor.parent.type == "call_expression":
+            function = ancestor.parent.child_by_field_name("function")
+            field = function.child_by_field_name("field") if function is not None and function.type == "selector_expression" else None
+            if field is not None and _text(field) in names:
+                return replace(refusal, described=_text(access))
+        ancestor = ancestor.parent
+    return refusal
 
 
 def _read_call(node: Node, accessors: frozenset[str]) -> Node | None:
@@ -485,7 +548,7 @@ def _references(path, source, declarations, accessors, repo_dir, lenient):
                             bare_proven = True
                             break
                         if not set_aside(node):
-                            refused.append(xk.refusal(path, node, xk.NOT_A_READ, source))
+                            refused.append(_store_described(_described(xk.refusal(path, node, xk.NOT_A_READ, source), node, accessor_set, path, source, repo_dir), node))
                         break
                     reason = _position_reason(call)
                     if reason is not None:
@@ -547,7 +610,7 @@ def _references(path, source, declarations, accessors, repo_dir, lenient):
                     break
                 if not set_aside(node):
                     reason = go_handles.FALLBACK_READ if _fallback_call(node) else xk.NOT_A_READ
-                    refused.append(xk.refusal(path, node, reason, source))
+                    refused.append(_store_described(_described(xk.refusal(path, node, reason, source), node, accessor_set, path, source, repo_dir), node))
                 break
             reason = _position_reason(call)
             if reason is None:
