@@ -219,8 +219,25 @@ class TitleOnlyTest:
     ordinal: int
 
 
+@dataclass(frozen=True)
+class PremiseTest:
+    """A test that stays though its title says this flag is off: it ran the
+    removed branch, but every assertion it makes is one the group's
+    kept-branch tests make the same way, so it passes once the removal lands
+    (:func:`_agrees`). Its title states a premise that no longer exists ("when
+    the flag is off but the environment is critical"), and that clause goes
+    (:func:`~flag_cleanup.ts_tests.reworded_premise`). The subject passed the
+    same test as a deletion's: this flag's words, or a bare "the flag" in a
+    group setting this flag and no other."""
+
+    callee: str
+    title: str
+    ordinal: int
+
+
 Decision = (
     PinnedTest | TrimmedTest | UndecidedTest | StrippedTest | ReportedTest | SwitchedTest | TitleOnlyTest
+    | PremiseTest
 )
 
 #: Why a test was left undecided, worded for the pull request's reader.
@@ -266,6 +283,9 @@ TITLE_ONLY_SUFFIX = (
 
 #: :func:`_contrast`'s decision for a :class:`TitleOnlyTest`.
 TITLE_ONLY = object()
+
+#: :func:`_contrast`'s decision for a :class:`PremiseTest`.
+PREMISE = object()
 
 #: :func:`_removed_only`'s answer when it decides nothing.
 _UNDECIDED = object()
@@ -333,6 +353,8 @@ def decide(
             decisions.append(SwitchedTest(identity.callee, identity.title, identity.ordinal))
         elif decision is TITLE_ONLY:
             decisions.append(TitleOnlyTest(identity.callee, identity.title, identity.ordinal))
+        elif decision is PREMISE:
+            decisions.append(PremiseTest(identity.callee, identity.title, identity.ordinal))
         elif decision is UNPROVEN:
             decisions.append(ReportedTest(identity.callee, identity.title, identity.ordinal))
         elif isinstance(decision, str):
@@ -347,6 +369,12 @@ def decide(
         ReportedTest(n.callee, n.title, n.ordinal) for n in named if (n.callee, n.title, n.ordinal) not in decided
     )
     return decisions
+
+
+def premise_titles(decisions: list[Decision]) -> frozenset[str]:
+    """The titles whose premise :func:`~flag_cleanup.ts_tests.rename_kept_titles`
+    drops (:class:`PremiseTest`)."""
+    return frozenset(d.title for d in decisions if isinstance(d, PremiseTest))
 
 
 def stripped_tests(
@@ -923,6 +951,18 @@ def _removed_only(node, title, verdict, about, removed, proven, evident, kept, g
         and not _agrees(removed, kept, data)
     ):
         return TITLE_ONLY
+    # Its title says this flag is off, but each of its assertions holds on the
+    # kept branch too: it stays, and its title's premise goes.
+    if (
+        asserts
+        and not identifier
+        and _agrees(removed, kept, data)
+        and (
+            _names_this_flag_off(title, group, root, context)
+            or _loosely_names_this_flag_off(title, group, root, context)
+        )
+    ):
+        return PREMISE
     # Its title says a flag is off, and its group sets this flag alone, but
     # not in words only this flag's key has: named, for a person to judge,
     # evidence or not, and in a file whose module mock returns a literal too.
@@ -1363,9 +1403,10 @@ def _value(part: list[Node], context: _Context, *, inherits: str | None = None) 
         for node in _walk(scope):
             if _opaque(node, context):
                 return _UNKNOWN
-            if node.type in _NAMES and _text(node, data) in context.held:
+            if node.type in _NAMES and _text(node, data) in context.held and not _in_type(node, scope):
                 # A constant holding a value for the flag: read it, and it is
-                # the test's value, which this does not follow.
+                # the test's value, which this does not follow. `typeof` it
+                # in a parameter's type reads nothing.
                 return _UNKNOWN
             if any(_sets_key(node, data, key) for key in context.default.siblings if key != flag_key):
                 return _UNKNOWN
@@ -1436,11 +1477,23 @@ def _opaque(node: Node, context: _Context) -> bool:
         for holder in node.named_children[1:]:
             inner = _plain(holder)[0] if holder.type == "jsx_expression" and _plain(holder) else holder
             if inner.type == "object":
-                if any(m.type == "spread_element" for m in _plain(inner)):
+                # A spread of a name this file binds is that name's object,
+                # trusted as the prop handed the name alone is; its own
+                # pairs are read where they stand.
+                if any(m.type == "spread_element" and not _bound_spread(m, context) for m in _plain(inner)):
                     return True
             elif inner.type != "identifier" or _text(inner, data) in context.file.imported:
                 return True
     return False
+
+
+def _bound_spread(spread: Node, context: _Context) -> bool:
+    """Whether ``...name`` spreads a plain name this file binds."""
+    argument = _plain(spread)
+    return (
+        len(argument) == 1 and argument[0].type == "identifier"
+        and _text(argument[0], context.data) not in context.file.imported
+    )
 
 
 # --- Which flag a title is about ----------------------------------------------

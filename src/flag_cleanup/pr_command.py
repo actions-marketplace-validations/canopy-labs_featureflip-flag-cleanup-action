@@ -76,7 +76,7 @@ from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
 from flag_cleanup.mock_stubs import INERT_OVERRIDE, PINNED_STUB
 from flag_cleanup.ts_tests import (
-    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_TITLE, VACUOUS_ASSERTION,
+    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_PREMISE, STALE_TITLE, VACUOUS_ASSERTION,
 )
 
 logger = logging.getLogger(__name__)
@@ -927,7 +927,7 @@ def _dry_run_caveats(
     )
     reworded_comments = sum(1 for _, kind, _ in bindings if kind == comment_sentences.REWORDED_KIND)
     renamed_tests = sum(1 for _, kind, _ in bindings if kind == RENAMED_TEST)
-    scaffolding = sum(1 for _, kind, _ in bindings if kind in (VACUOUS_ASSERTION, STALE_TITLE))
+    scaffolding = sum(1 for _, kind, _ in bindings if kind in (VACUOUS_ASSERTION, STALE_TITLE, STALE_PREMISE))
     identical_tests = sum(1 for _, kind, _ in bindings if kind == IDENTICAL_TEST)
     removed_defaults = sum(1 for _, kind, _ in bindings if kind == REMOVED_DEFAULT)
     off_branch = sum(1 for _, kind, _ in bindings if kind == OFF_BRANCH_TEST)

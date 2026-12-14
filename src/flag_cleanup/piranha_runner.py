@@ -4012,7 +4012,14 @@ def _transform_flag_attempt(
     # describes a condition that no longer exists. After the deletion, which
     # identifies its tests by title. See `ts_tests.rename_kept_titles`.
     summaries, renamed_tests = _rename_kept_titles(
-        summaries, language, flag_key, spec.true_literal if treatment else spec.false_literal, repo_dir
+        summaries, language, flag_key, spec.true_literal if treatment else spec.false_literal, repo_dir,
+        premises={
+            path: titles for path, tests in pinned_tests.items()
+            if (titles := ts_branch_tests.premise_titles(tests))
+        },
+        # As the deletion: a test file the run left alone is judged once the
+        # run has folded a read of the flag and none is left.
+        folded=read_folded and not read_left,
     )
 
     # The parameters the bound-entry deletions left unread, where no call can
@@ -7367,15 +7374,21 @@ def _test_scaffolding(
 
 
 def _rename_kept_titles(
-    summaries, language: str, flag_key: str, kept: str, repo_dir: str
+    summaries, language: str, flag_key: str, kept: str, repo_dir: str,
+    premises: dict[str, frozenset[str]] | None = None, folded: bool = False,
 ) -> tuple[list, tuple[tuple[str, str, str], ...]]:
     """Rewrite each changed file's titles that name the kept branch; a
     ``(path, "renamed test", "<old>\\n<new>")`` row for each.
 
     Only a file the transform changed, as with the deletion: an untouched file
     is not part of this removal, and a file put back whole has no summary
-    change left to add to.
+    change left to add to. ``premises`` holds, by path, the titles of kept
+    tests whose premise that the flag is off goes
+    (:func:`ts_branch_tests.premise_titles`); a file holding one is renamed
+    though the run left it alone once the run ``folded`` a read, as the
+    deletion judges it.
     """
+    premises = premises or {}
     if ts_tests.covers(language):
         rename = ts_tests.rename_kept_titles
     elif jvm_test_titles.covers(language):
@@ -7388,7 +7401,8 @@ def _rename_kept_titles(
     # is actually a candidate. A test with one is not renamed.
     snapshots: frozenset[str] | None = None
     for summary in summaries:
-        if summary.original_content == summary.content:
+        own = premises.get(summary.path, frozenset())
+        if summary.original_content == summary.content and not (own and folded):
             result.append(summary)
             continue
         def stored(name: str = os.path.basename(summary.path)) -> bool:
@@ -7397,20 +7411,61 @@ def _rename_kept_titles(
                 snapshots = ts_tests.stored_snapshot_names(repo_dir)
             return name in snapshots
 
-        extra = {"before": summary.original_content} if rename is ts_tests.rename_kept_titles else {}  # identity: a function
+        typescript = rename is ts_tests.rename_kept_titles  # identity: a function
+        extra = {"before": summary.original_content, "premises": own} if typescript else {}
         content, renamed = rename(
             summary.content, _grammar_of(summary.path, language), flag_key, kept, stored, **extra
         )
+        relative = os.path.relpath(summary.path, repo_dir)
+        rows.extend(_stale_premises(relative, own, renamed))
         if not renamed:
             result.append(summary)
             continue
         Path(summary.path).write_text(content, encoding="utf-8")
         result.append(Rewrite(summary.path, summary.original_content, content))
-        relative = os.path.relpath(summary.path, repo_dir)
         rows.extend(
             (relative, ts_tests.RENAMED_TEST, f"{old}\n{new}") for old, new in renamed
         )
+    # A file holding a premise that nothing else in the run edited is in no
+    # summary: renamed on the same terms as the deletion judges it.
+    seen = {os.path.abspath(summary.path) for summary in result}
+    for path, titles in premises.items():
+        if not folded or os.path.abspath(path) in seen or rename is not ts_tests.rename_kept_titles:  # identity: a function
+            continue
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not _judged_unchanged(text, path, language, flag_key, folded):
+            continue
+
+        def stored_here(name: str = os.path.basename(path)) -> bool:
+            nonlocal snapshots
+            if snapshots is None:
+                snapshots = ts_tests.stored_snapshot_names(repo_dir)
+            return name in snapshots
+
+        content, renamed = rename(
+            text, _grammar_of(path, language), flag_key, kept, stored_here, premises=titles
+        )
+        rows.extend(_stale_premises(os.path.relpath(path, repo_dir), titles, renamed))
+        if not renamed:
+            continue
+        Path(path).write_text(content, encoding="utf-8")
+        result.append(Rewrite(path, text, content))
+        rows.extend(
+            (os.path.relpath(path, repo_dir), ts_tests.RENAMED_TEST, f"{old}\n{new}") for old, new in renamed
+        )
     return result, tuple(rows)
+
+
+def _stale_premises(
+    relative: str, premises: frozenset[str], renamed: list[tuple[str, str]]
+) -> list[tuple[str, str, str]]:
+    """A ``stale premise title`` row for each premise title the rename left as
+    it was: named, so no title saying the flag is off is left unmentioned."""
+    done = {old for old, _new in renamed}
+    return [(relative, ts_tests.STALE_PREMISE, title) for title in sorted(premises - done)]
 
 
 def _refuse_unresolved_doubles(unresolved: dict[str, list[str]], display_name: str, flag_key: str) -> None:

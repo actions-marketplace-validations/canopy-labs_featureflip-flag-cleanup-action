@@ -8,6 +8,28 @@ has no section here is refused before anything is built. Changes that have not
 been released yet are kept as separate notes and gathered into the version's
 section when it is released.
 
+## 2.28.2
+
+### Fixed
+
+- TypeScript and JavaScript: test titles that still described the removed
+  flag are rewritten in more cases. A kept test that ran the removed default,
+  and whose assertions hold without the flag, loses the "when the flag is
+  off" premise from its title ("shows the section when the flag is off but
+  the environment is critical" becomes "shows the section when the
+  environment is critical"); one that cannot lose it cleanly is listed for
+  you to reword instead of going unmentioned. A `describe` label naming the
+  key, `describe('Checkout page (old-checkout)')`, loses the label. A kept
+  title ending in "only when the flag is on" or "when its flag is on" loses
+  that clause, and "the flag" is taken to be this flag inside a `describe`
+  that names its key, even where the test's code names flags in other ways.
+- TypeScript and JavaScript: two test shapes no longer stop the run from
+  telling which branch a test ran. One is a flag-like prop spreading a name
+  the file binds (`flag={{ ...base, archived: true }}`). The other is a
+  helper whose parameter type names a constant of flag values
+  (`flags: typeof on`). Such a test is now judged by what it asserts, like
+  its neighbours.
+
 ## 2.28.1
 
 ### Fixed

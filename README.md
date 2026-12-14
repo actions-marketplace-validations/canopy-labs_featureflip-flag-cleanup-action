@@ -6990,7 +6990,10 @@ key (with or without "the" and "flag") and "is on" (or *enabled*, *true*,
 *turned on*; *off*, *disabled*, *false*, *not enabled* for an off branch),
 `with` followed by the key and the state, each either ending the title, as
 one half of an `and`, or opening it before a comma. A trailing "(default)"
-goes with the clause. A trailing `even with` followed by the key and the kept
+goes with the clause, and so does an `only` before a trailing clause: once the
+flag is gone its condition always holds (`except when` is left, since dropping
+it would say the opposite). A label naming the key and no state, such as
+`describe('Checkout page (old-checkout)', …)`, loses the label. A trailing `even with` followed by the key and the kept
 state (`… on the %s plan even with old-checkout on`) is dropped too, with a
 comma or dash before it, since it stays true once the flag is gone; it also
 works in an `it.each([…])('…', …)` title. The same trailing phrase without
@@ -7003,7 +7006,24 @@ module-level statements, every helper in the same file that the test calls
 cannot be seen), and the file's mock factories. Any other boolean-like value
 there, an object spread, a name bound to an object or boolean, or a call or
 attribute named for flags that carries more than this flag's pin, keeps the
-title. A test with no stripped pin keeps its title too.
+title. A test with no stripped pin keeps its title too. `only when the flag
+is on` and `when its flag is on` count as the same phrase. Where the test's own
+code names flags in other ways (it renders a page about a flag, say), "the
+flag" could be one of those, so the title is kept unless a `describe` around
+the test names the key, or "its flag" follows a word of the key
+(`shows the checkout card only when its flag is on`).
+
+A kept test can say the removed state too. A test that never set the flag
+ran its removed default, and its title may say so (`shows the section when
+the flag is off but the environment is critical`). When everything it
+asserts is something a kept-branch test beside it asserts the same way, it
+still passes once the flag is gone, so it stays, and only its premise is out
+of date. That clause is dropped (`shows the section when the environment is
+critical`), on the same terms that decide whether such a title is about this
+flag at all: the key, a word only it has, or a bare "the flag" in a group that
+sets this flag and no other. One that would lose its clause unevenly (`only
+when the gate is off`) is listed under "may still describe the removed
+branch" for you to reword.
 
 One limit: a helper imported from another file is trusted only when the test
 passes this flag's pin to it literally (`renderPage({ 'old-checkout': true })`).

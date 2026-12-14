@@ -480,6 +480,7 @@ def rename_kept_titles(
     kept: str,
     has_stored_snapshot: Callable[[], bool] | bool = False,
     before: str | None = None,
+    premises: frozenset[str] = frozenset(),
 ) -> tuple[str, list[tuple[str, str]]]:
     """``source`` with the flag's condition dropped from every title naming the
     KEPT branch, and ``(old, new)`` for each title it rewrote.
@@ -505,6 +506,11 @@ def rename_kept_titles(
     kept value there and pinned no other flag: the "gate" is then this flag,
     and the entry that made the phrase true was stripped. See
     :func:`reworded_pinned_title`.
+
+    ``premises`` are titles of kept tests that ran the removed branch and
+    assert only what the kept branch does too, whose title says this flag is
+    off (:class:`~flag_cleanup.ts_branch_tests.PremiseTest`): each loses
+    that clause (:func:`reworded_premise`) when no other test has its title.
     """
     # Stored snapshots and screenshots are keyed by the full test name, so a
     # rename orphans them wherever the assertion sits (a helper, an
@@ -540,6 +546,8 @@ def rename_kept_titles(
         new = reworded_title(title, flag_key, kept) if raw == title else None
         if new is None and raw == title and title in pinned_titles and after_counts[title] == 1:
             new = reworded_pinned_title(title, flag_key, kept)
+        if new is None and raw == title and title in premises and after_counts[title] == 1:
+            new = reworded_premise(title, flag_key, kept)
         if new is None:
             continue
         if not checked:
@@ -898,7 +906,7 @@ def _pinned_clause(kept: str) -> re.Pattern[str]:
     noun = r"(?P<noun>flag|feature|toggle|gate)"
     state = rf"(?:{_STATES[kept]})"
     return re.compile(
-        rf"(?:\s*[,—–-])?\s+(?:even\s+)?(?:with|when)\s+the\s+{noun}"
+        rf"(?:\s*[,—–-])?\s+(?:even\s+|only\s+)?(?:with|when|while)\s+(?P<article>the|its)\s+{noun}"
         rf"(?:\s+(?:is|are))?\s+{state}(?:\s*\((?:by\s+)?default\))?(?=[\s.]*$)",
         re.IGNORECASE,
     )
@@ -1178,10 +1186,77 @@ def _pinned_titles(before: str, language: str, flag_key: str, kept: str) -> froz
                 elif inner.type == "pair" and _keyed_by(inner, data, flag_key):
                     spell_skip.add(inner.id)
         noun = match.group("noun").lower()
-        if any(_spells(scope, data, noun, spell_skip) for scope in [*strict, *helpers]):
+        if not _says_which(title[: match.start()], match.group("article"), node, data, flag_key) and any(
+            _spells(scope, data, noun, spell_skip) for scope in [*strict, *helpers]
+        ):
             continue
         found.add(title)
     return frozenset(found)
+
+
+def reworded_premise(title: str, flag_key: str, kept: str) -> str | None:
+    """``title`` without the clause saying the flag is in the REMOVED state,
+    or ``None``.
+
+    For a kept test that ran the removed branch and asserts only what the
+    kept branch does too (see :class:`~flag_cleanup.ts_branch_tests.PremiseTest`):
+    its title states a premise ("when the flag is off but the environment is
+    critical") that no longer exists, while what it asserts still holds. The
+    subject is this flag's key, or a bare ``the``/``its``/``this`` + flag
+    noun, which the decision has already pinned to this flag. One of four
+    shapes, each anchored on what follows the state word; the result must be
+    non-empty, unhedged, with no dangling connective or qualifier and no
+    removed state left.
+    """
+    removed_literal = "true" if kept == "false" else "false"
+    if "\n" in title or _HEDGES.search(title):
+        return None
+    key = rf"(?<![A-Za-z0-9_-]){re.escape(flag_key)}(?![A-Za-z0-9_-])"
+    noun = r"(?:flag|feature|toggle|gate)"
+    ref = rf"(?:(?:the|its|this)\s+{noun}|(?:the\s+)?(?:{noun}\s+)?{key}(?:\s+{noun})?)"
+    state = rf"(?:{_STATES[removed_literal]})"
+    conj = r"(?:when|while|if|once)"
+    tail = r"(?=\s*(?:\([^()]*\))?[\s.]*$)"
+    flags = re.IGNORECASE
+    shapes = [
+        # `X when REF is STATE but Y` / `… and Y` → `X when Y`.
+        (re.compile(rf"\b({conj})\s+{ref}\s+(?:is|are)\s+{state}\s*,?\s+(?:but|and)\s+", flags), r"\1 "),
+        # `X when Y and REF is STATE` → `X when Y`.
+        (re.compile(rf"\s+and\s+{ref}\s+(?:is|are)\s+{state}(?=\s*(?:,|\(|$))", flags), ""),
+        # `X when REF is STATE` → `X`.
+        (re.compile(rf",?\s+{conj}\s+{ref}\s+(?:is|are)\s+{state}{tail}", flags), ""),
+        # `X, with REF STATE` → `X`.
+        (re.compile(rf"\s*[,—–-]?\s+with\s+{ref}\s+{state}{tail}", flags), ""),
+    ]
+    new = _drop_kept_clause(title, shapes)
+    if (
+        new is None
+        or not new.strip()
+        or _DANGLING.search(new)
+        or _QUALIFIERS.search(new)
+        or _DANGLING_PUNCTUATION.search(new)
+        or _removed_state_pattern(flag_key, removed_literal).search(new)
+        or re.search(rf"\b{noun}\s+(?:is|are)\s+{state}\b", new, flags)
+        or new.count("\\") != title.count("\\")
+    ):
+        return None
+    return new
+
+
+def _says_which(head: str, article: str, node: Node, data: bytes, flag_key: str) -> bool:
+    """Whether a pinned test's "the flag" / "its flag" is this flag on the
+    title's own evidence, though its code spells the noun (a flag the page
+    shows, a ``mockFlag``): a group enclosing it names the key
+    (``describe('Pay tab (web-pay)')``), or ``its`` points back to words in
+    ``head``, the title before the clause, one of which is a word of this
+    key's no generic one ("the checkout card only when its flag is on" for
+    ``old-checkout``)."""
+    if any(key_in(group, flag_key) for group in _describe_chain(node, data)):
+        return True
+    if article.lower() != "its":
+        return False
+    words = {w for w in _key_words(flag_key) if len(w) >= 4} - _FLAG_WORDS
+    return bool(words & {w.lower() for w in re.findall(r"[A-Za-z0-9]+", head)})
 
 
 def reworded_pinned_title(title: str, flag_key: str, kept: str) -> str | None:
@@ -1412,8 +1487,9 @@ def _kept_clauses(flag_key: str, kept: str) -> list[tuple[re.Pattern[str], str]]
             ),
             "",
         ),
-        # `renders X when REF is STATE` → `renders X`.
-        (re.compile(rf",?\s+{clause}{default}(?=[\s.]*$)", flags), ""),
+        # `renders X when REF is STATE` → `renders X`; `only when` too: with the
+        # flag gone its condition always holds, so "only" says nothing.
+        (re.compile(rf",?\s+(?:only\s+)?{clause}{default}(?=[\s.]*$)", flags), ""),
         # `when REF is STATE and Y` → `when Y`.
         (
             re.compile(
@@ -1426,6 +1502,10 @@ def _kept_clauses(flag_key: str, kept: str) -> list[tuple[re.Pattern[str], str]]
         (re.compile(rf"\s+and\s+{ref}\s+(?:is|are)\s+{state}{default}(?=\s*(?:,|$))", flags), ""),
         # `when REF is STATE, X` → `X`.
         (re.compile(rf"^\s*{clause}{default}\s*,\s*", flags), ""),
+        # `Checkout page (REF)` → `Checkout page`: a group or test labelled
+        # with the flag that gated it, no state said. Last: a title that also
+        # says the state loses that clause first, and keeps the label.
+        (re.compile(rf"\s*\(\s*{ref}\s*\)", flags), ""),
     ]
 
 
@@ -1897,6 +1977,12 @@ VACUOUS_ASSERTION = "vacuous assertion"
 #: The ``bindings`` kind of a kept test whose title still describes what the
 #: removed branch did. Text: the title.
 STALE_TITLE = "stale test title"
+
+#: The ``bindings`` kind of a kept test whose title says this flag is off
+#: though what it asserts holds once the flag is gone
+#: (:class:`~flag_cleanup.ts_branch_tests.PremiseTest`), and whose clause
+#: :func:`reworded_premise` could not drop. Text: its title.
+STALE_PREMISE = "stale premise title"
 
 #: The ``bindings`` kind of a kept test the run left identical to a test
 #: beside it by taking the flag's value out of it. Text: its title and the

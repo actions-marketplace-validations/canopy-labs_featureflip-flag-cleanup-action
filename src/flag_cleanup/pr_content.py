@@ -77,7 +77,7 @@ from flag_cleanup.ts_tests import REMOVED_DEFAULT, RENAMED_TEST
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
 from flag_cleanup.ts_hook_deps import EMPTIED_EFFECT
 from flag_cleanup.ts_tests import (
-    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_TITLE, VACUOUS_ASSERTION,
+    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_PREMISE, STALE_TITLE, VACUOUS_ASSERTION,
 )
 from flag_cleanup.urls import without_userinfo
 
@@ -250,6 +250,7 @@ REPORTED_BINDING_KINDS = frozenset(
         RENAMED_TEST,
         VACUOUS_ASSERTION,
         STALE_TITLE,
+        STALE_PREMISE,
         IDENTICAL_TEST,
         OFF_BRANCH_TEST,
         UNWRAPPED_PROVIDER,
@@ -911,12 +912,14 @@ def _readiness_lines(rows: list[tuple[str, str, str]]) -> list[str]:
             "",
         ]
     return lines
-def _test_scaffolding_lines(vacuous: list[tuple[str, str]], titles: list[tuple[str, str]]) -> list[str]:
+def _test_scaffolding_lines(
+    vacuous: list[tuple[str, str]], titles: list[tuple[str, str]], premises: list[tuple[str, str]] = (),
+) -> list[str]:
     """The callout naming each kept test line that may still describe the
     removed branch, or nothing."""
-    if not vacuous and not titles:
+    if not vacuous and not titles and not premises:
         return []
-    count = len(vacuous) + len(titles)
+    count = len(vacuous) + len(titles) + len(premises)
     lines = [
         f"> **{count} test line{'' if count == 1 else 's'} may still describe the removed "
         f"branch.** Each is in a test this pull request kept. Check "
@@ -939,6 +942,14 @@ def _test_scaffolding_lines(vacuous: list[tuple[str, str]], titles: list[tuple[s
         lines += [f">   - {_md_code(path)}: {_md_code(text)}" for path, text in titles[:20]]
         if len(titles) > 20:
             lines.append(f">   - ...and {len(titles) - 20} more")
+    if premises:
+        lines.append(
+            "> - A title saying the flag is off, on a test kept because what it "
+            "asserts still holds without the flag; only the title is out of date:"
+        )
+        lines += [f">   - {_md_code(path)}: {_md_code(text)}" for path, text in premises[:20]]
+        if len(premises) > 20:
+            lines.append(f">   - ...and {len(premises) - 20} more")
     return [*lines, ""]
 
 
@@ -2697,6 +2708,9 @@ def pr_body(
     stale_titles = [
         (path, text) for path, kind, text in bindings if kind == STALE_TITLE
     ]
+    stale_premises = [
+        (path, text) for path, kind, text in bindings if kind == STALE_PREMISE
+    ]
     identical_tests = [
         (path, text) for path, kind, text in bindings if kind == IDENTICAL_TEST
     ]
@@ -2727,7 +2741,7 @@ def pr_body(
     lines += _failing_assertion_lines(failing_assertions)
     lines += _removed_state_test_lines(removed_state_tests)
     lines += _removed_state_mixed_test_lines(removed_state_mixed_tests)
-    lines += _test_scaffolding_lines(vacuous_assertions, stale_titles)
+    lines += _test_scaffolding_lines(vacuous_assertions, stale_titles, stale_premises)
     lines += _identical_test_lines(identical_tests)
     lines += _constant_guard_lines(constant_guards)
     lines += _collapsed_function_lines(
