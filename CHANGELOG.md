@@ -8,6 +8,21 @@ has no section here is refused before anything is built. Changes that have not
 been released yet are kept as separate notes and gathered into the version's
 section when it is released.
 
+## 2.28.1
+
+### Fixed
+
+- TypeScript and JavaScript: a test whose title says a flag is off ("hides
+  the triggers tab when the flag is off", "when the permanence gate is off")
+  is now deleted and listed as "deleted on its title alone" even when the
+  project has a second flag whose key has the same words apart from generic
+  ones such as `web` or `flag` (`flag-triggers` beside `web-flag-triggers`).
+  No title can name one of the pair and not the other, so that second key
+  is no longer counted as a flag the title might mean. The title's own "gate"
+  or "flag" also no longer matches another key's word that starts the same
+  way ("gated"). Such tests used to be left in place, failing, for you to
+  delete by hand.
+
 ## 2.28.0
 
 ### Changed

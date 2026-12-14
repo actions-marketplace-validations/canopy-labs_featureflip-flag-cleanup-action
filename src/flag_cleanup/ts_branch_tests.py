@@ -1596,12 +1596,15 @@ def _loosely_names_this_flag_off(title: str, group: Node, root: Node, context: _
     source = context.data.decode("utf-8")
     named = [key for key in siblings if re.search(rf"{_KEY_START}{re.escape(key)}{_KEY_END}", source)]
     # Each other key's words but generic ones: a title holding all of them
-    # names that key.
-    spelled_out = [
-        words_of for key in siblings
-        if (words_of := {w for w in ts_tests._key_words(key) if len(w) > 1 and not w.isdigit()}
-            - _GENERIC_KEY_WORDS)
-    ]
+    # names that key. Not a twin whose words are this key's own, generic ones
+    # aside (`flag-triggers` beside `web-flag-triggers`): no title can name
+    # one and not the other, so it points away from this key no more than to
+    # it, and the group sets this key alone.
+    def meaningful(key: str) -> set[str]:
+        return {w for w in ts_tests._key_words(key) if len(w) > 1 and not w.isdigit()} - _GENERIC_KEY_WORDS
+
+    own = meaningful(flag_key)
+    spelled_out = [words_of for key in siblings if (words_of := meaningful(key)) and words_of != own]
     if words and not _computed_key(root, context.data):
         taken = {w for key in named for w in ts_tests._key_words(key)}
         distinctive = {
@@ -1645,13 +1648,16 @@ def _loosely_names_this_flag_off(title: str, group: Node, root: Node, context: _
         return False
     # Every word of every other key counts, its first one too, in a plural or
     # other ending ("banners" for `web-beta-banner`), except a generic one and
-    # one this key has as well.
+    # one this key has as well. A generic word of the title is no other key's
+    # either: the subject's own "gate" is not `plan-gated-…`'s "gated".
     others = {
         w for key in siblings for w in ts_tests._key_words(key) if len(w) > 1 and not w.isdigit()
     } - _GENERIC_KEY_WORDS - set(words)
     return not any(
-        _inflects(said.lower(), other)
-        for scope in scopes for said in re.findall(r"[A-Za-z0-9]+", scope) for other in others
+        _inflects(said, other)
+        for scope in scopes for said in map(str.lower, re.findall(r"[A-Za-z0-9]+", scope))
+        if said not in _GENERIC_KEY_WORDS
+        for other in others
     )
 
 
