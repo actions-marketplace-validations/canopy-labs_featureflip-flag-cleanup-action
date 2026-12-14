@@ -927,6 +927,11 @@ default hiding in the code. Set `dry-run: true` explicitly (as the quick-start
 above does) to only compute and print each candidate's diff. A dry run never
 writes to GitHub: no branch, no push, no pull request, no comment, no label.
 
+The diff shows each file once, from the file as it was to the file as the
+removal leaves it, even when more than one language's pass changed it (a
+`.tsx` file whose read of a `.ts` key constant one pass folds and whose
+comment about the flag another pass removes).
+
 It does still **read**, when the workflow passes `GITHUB_TOKEN` through. Each
 flag gets the same lookup a real run makes before anything else, so a flag
 whose removal pull request is already open, merged or closed prints
@@ -6264,9 +6269,9 @@ nothing resolves, none uses `export =`, a CommonJS store names its key, no
 export name is spelled with an escape, and nothing stores `__proto__`), the
 name is not among them, and it is not one a module object may inherit
 (`valueOf`, `toString`, `hasOwnProperty`, `call`, `bind`, …). A dynamic
-`import()` of the module keeps the entry too when such a module may export
-`then` (or its exports cannot be listed): resolving the load calls it with
-the module. So does a tag name in a markup
+`import()` of the module, or any load of it that is awaited (`await
+require(…)`), keeps the entry too when such a module may export `then` (or
+its exports cannot be listed): resolving the load calls it with the module. So does a tag name in a markup
 expression or attribute, after a `/` or backtick in an expression, or followed
 by anything but `>`, `/>` or an attribute; a default import counts only when
 the module hands the table on as its default). A name spelled inside a
@@ -6396,7 +6401,16 @@ component's markup, outside its script blocks, hold too. A module specifier
 written with an escape or a substitution (`'.\x2fflags'`) is never resolved:
 it holds wherever it appears. A key written with an escape sequence (`'\x6cook'`) is never
 treated as a literal. The only objects whose entry goes without a binding are the literals a
-test file hands straight to a call, a JSX attribute or an array. A test file is
+test file hands straight to a call, a JSX attribute or an array. In a test file,
+a `const` bound to such a literal of plain pairs (`const on = { 'my-flag': true }`)
+may be handed on the same way (`render(ui, on)`, `flags={on}`, `[on]`), as well
+as named in a type (`typeof on`) or read as above, when no other declaration in
+the file uses its name: that is the literal written at each use. Any other use
+of the name, such as a spread (`{ ...on }`), a copy, a nested value
+(`{ flags: on }`) or a function returning it, keeps the entry, and so does
+handing it to a builtin that reads every key (`Object.keys(on)`,
+`Reflect.get(on, k)`, `JSON.stringify`, `structuredClone`, `Array.from`,
+`new Map`, `new Set`). A test file is
 decided by its path (`*.test.*`, `*.spec.*`, `__tests__/`), and never one with
 `import.meta.vitest`. The rest of the removal still ships, and the pull request
 lists the table under "deliberately left in place", with the line of the mention
@@ -6641,9 +6655,17 @@ declaration proves it. The helper is a `function`, or a `const` bound to a
 function, declared in a test file (one that declares a titled `it`, `test` or
 `describe`), in a module or inside a block such as `describe(…, () => { … })`;
 its name is used in that scope only as the callee of a plain call; the
-parameter is its last (a `this` parameter does not count), plain, with no
-default or `= {}`; every call passes `{}` or, with the `= {}` default,
-nothing; and every read of the parameter is a whole JSX attribute value. A
+parameter is plain, with no
+default or `= {}`, and need not be the last: a call such as
+`renderConfig({}, 'env-2')` becomes `renderConfig('env-2')`, which needs every
+call that reaches that position to pass `{}` there (a `this` parameter does not
+count); every call passes `{}`, a name that is bound only to `{}` (`const ON =
+{}`, spelled nowhere else but as that argument, so its declaration goes with
+it as a stranded local), or, with the `= {}` default, nothing; and every
+read of the parameter is a whole JSX attribute value or the last argument of
+a call to a function declared once in the same file whose parameter defaults to
+`{}` (the argument is then left out). A shared name, or a forwarded read inside
+a function the helper builds, goes only on the proof below. A
 single read outside any nested function goes as it is. Several reads, or a
 read inside a function the helper builds (a `wrapper: ({ children }) => …`
 passed to `render`, or a curried `(flags) => ({ children }) => …`), would
@@ -6709,15 +6731,19 @@ it('shows the footer even if the flag is off', () => {
 
 That test asserts behaviour the code can no longer produce, so it would fail
 whatever happened to the override. "The flag is off", "with the feature
-disabled", "when old-checkout is off" all count. A title with no spaces,
-written as one identifier (`nav_entry_hidden_when_flag_off`,
-`navEntryHiddenWhenOldCheckoutOff`, `renders-toggle-off-icon`), never gets a
-test deleted, by this rule or any below: its words can just as well be the
-name of a component or a handler (`rendersToggleOffIcon` reads "toggle off",
-`callsOnToggle` "on toggle"), and a word of the key can be another flag's or
-a component's too. Read as words, one that would have counted is kept with
-its override stripped and listed under "kept tests may still assert the off
-branch". A title that hedges with
+disabled", "when old-checkout is off" all count, and so does "while the flag
+is dark" when the branch removed is `false` and the test pins the flag to
+`false` itself (left at a default, "dark" names a theme as readily as a
+state). A title with no spaces, written as one identifier
+(`nav_entry_hidden_when_flag_off`, `navEntryHiddenWhenOldCheckoutOff`,
+`renders-toggle-off-icon`), never gets a test deleted by this rule: its words
+can just as well be the name of a component or a handler
+(`rendersToggleOffIcon` reads "toggle off", `callsOnToggle` "on toggle"), and
+a word of the key can be another flag's or a component's too. Read as words,
+one that would have counted is kept with its override stripped and listed
+under "kept tests may describe the off branch", unless what the test
+does settles it (see "What a test does decides it too" below). A title that
+hedges with
 *even*, *regardless* or *whether* describes behaviour that holds in both
 states, so that test is kept and its override stripped, and so is any test
 whose title does not mention the flag at all. Choosing from a title is a
@@ -6793,16 +6819,50 @@ exactly the same thing up to one assertion: statement for statement from the
 start of the test, the same bindings, render arguments, wrapper props,
 interactions and waits, only the flag's override differing (`createWrapper()`
 against `createWrapper({ 'k': true })`, where the helper's parameter defaults
-to `{}`), and then the same Testing Library query asserted the other way
+to `{}`, or `renderWithFlag(false)` against `renderWithFlag(true)`, where the
+helper's parameter feeds the override and goes with it), and then the same
+Testing Library query asserted the other way
 (`expect(screen.queryByText('Lifecycle')).not.toBeInTheDocument()` against
 `expect(screen.getByText('Lifecycle')).toBeInTheDocument()`, both immediate or
-both waited for). `toBeVisible` is not presence. What happens next:
+both waited for). `toBeVisible` is not presence; `expect(screen.getByRole(…))`
+is, whatever the matcher after it, because the query throws unless the
+element is there. What happens next:
 
 * **Proven, and its title says it is about the flag being off**, in any words
-  ("hides the control when the gate is off"): it's deleted and listed like the
-  others.
-* **Proven within one test that runs both branches in turn**, with an
-  `unmount()` or `cleanup()` between the halves:
+  ("hides the control when the gate is off", or a title written as one
+  identifier whose words say so, `nav_entry_hidden_when_flag_off`): it's
+  deleted and listed like the others.
+* **Not proven, but its title says it is about this flag being off**, and it
+  asserts something (a spy read counts): it's deleted too, with no twin
+  needed. What the title says is off has to be this flag's key in words no
+  other flag could be: the key itself ("when web-analytics is off") or all
+  of its words, never as part of a longer key ("when web-analytics-v2 is
+  off" is another flag); or a run of its words including one that no other
+  flag the run knows of has in any form (a word counts as another key's
+  when the two begin with the same three letters or one begins the other:
+  "report" is `web-reports-v2`'s word too, "child" is `web-children`'s),
+  followed by "flag", "feature flag",
+  "toggle" or "gate" ("when the permanence gate is off"). Alone, such a
+  word may be a permission or a plan's ("when export is disabled for
+  viewers"). Between that subject and the state only a flag noun and "is",
+  "stays", "remains" and the like may stand. A bare
+  "the flag", "its gate" or "the feature" never counts: it may be another
+  flag ("hides the Copilot panel when its flag is off"), or no flag at all
+  ("renders nothing when the gate is disabled", "shows the upgrade prompt
+  when the feature is disabled"). Nor does a word another flag's key has
+  too, whatever the test file names, or a switch on the page ("the archive
+  toggle off"). Such a test, when its `describe` sets this flag and no
+  other, is named under "kept tests may describe the off branch" (see
+  below): it may describe the removed branch, so delete it by hand if so.
+  Two exceptions: a test whose every assertion is one
+  the kept-branch tests beside it make the same way passes once the removal
+  lands, and stays; and a title written as one identifier deletes only when
+  an assertion of the test is one the kept-branch tests make the other way,
+  since its words may just as well name a component (`rendersToggleOffIcon`).
+  A file whose module mock returns a literal (`vi.fn(() => 'org-1')`) is
+  still judged this way, unless the mock names the flag.
+* **A test that runs both branches in turn**, with an `unmount()` or
+  `cleanup()` between the parts:
 
   ```ts
   it('shows the card only when its flag is on', () => {
@@ -6815,44 +6875,68 @@ both waited for). `toBeVisible` is not presence. What happens next:
   });
   ```
 
-  Only the half that ran the removed branch is cut, and only when the cut is
-  clean: setup before the first render stays; the cut half does nothing but
-  render with Testing Library's own `render`, query, wait, assert and unmount;
+  The parts that ran the removed branch are cut, whether or not anything
+  proves they fail once the removal lands: left in, each runs the kept branch
+  under assertions about the removed one. The cut has to be clean: setup
+  before the first render stays; a cut part that runs before kept code does
+  nothing but render (with Testing Library's own `render`, or a helper of the
+  same file that only declares and returns), query, wait, assert and unmount;
   nothing it declares is read afterwards; no part matches a stored snapshot;
   nothing in the test reads a spy (`toHaveBeenCalled…`, `nthCalledWith`, …),
   touches shared state (storage, `window`, fake timers, a mock server's
   handlers, a store), or hands a setup binding (a shared query client) to
-  both halves. The pull request lists the test with "only the part that ran
-  the removed branch was cut". What the component itself does to shared
-  state while rendering can't be seen; a kept half that depends on it fails
-  as it would have anyway.
+  more than one part. A local of the test that only the cut part read goes
+  with it when declaring it does nothing else (a function, a literal,
+  `vi.fn()`, `userEvent.setup()`); when it might (`new QueryClient()`), the
+  test is not cut. In a file whose module mock returns a literal, only a
+  part that pins the removed value itself is cut. The pull request lists the
+  test with "only the part that ran the removed branch was cut". What the
+  component itself does to shared state while rendering can't be seen, and
+  an unproven cut can change timing (a kept part that relied on data the cut
+  part waited for): a kept part that depends on either fails, and the test
+  suite shows it.
+* **Helpers left unused**: a function of the test file, at its top level
+  or directly in a `describe`, that only deleted or cut tests called is
+  deleted with them, and so is an import nothing reads any more. One named
+  any other way stays: exported, in an `each` table, sharing its name with
+  an overload or a namespace, or spelled in a string, where `eval` or
+  `new Function` could call it.
+* **A test that shares a line with other code** (`}); cleanup();`) cannot
+  be cut out on its own, and refuses the flag rather than staying silently;
+  a comment after its closing `});` goes with it.
+* **A test that switches the flag mid-test**: it renders with the removed
+  value as the registry default, asserts something, and then hands a setter
+  a `const` holding the kept value (`act(() => setFlags(FLAGS_ON))`). Once
+  the removal lands there is no switch, and what it asserted before the
+  switch fails. It's deleted, and listed as switching the flag mid-test.
 * **Refused, naming the test**, so you can delete or rewrite it first: a test
   proven to fail whose title says nothing about the flag; one whose title
-  says it is about the flag being off and that asserts a query the opposite
-  way from the kept-branch tests beside it, but differs from all of them in
-  something besides the flag (other props, an extra click, another mock
-  value), so its failing can't be proven; and a test running both branches
-  whose halves aren't such a pair or can't be cut apart cleanly. Guessing
-  would leave a failing test or delete a passing one.
-* **Named, and left as it is**: a test that runs the removed branch, whose
-  title says it is about a flag being off ("falls back when analytics is
-  off", "has no tab when the flag is off") and whose own `describe` sets this
-  flag and no other, so "the flag" is this one, but that nothing above proves
-  fails: no kept-branch test pairs with it, and no assertion of it is one the
-  kept-branch tests make the other way. It may still pass (its title can name
-  a second condition that holds either way), so it is listed under "kept
-  tests may still assert the off branch" for you to check. One whose every
-  assertion is one the kept-branch tests beside it make the same way is not
-  listed. So is a test that runs the removed branch under a title with no
-  spaces (see above), even beside a kept-branch test that pairs with it. A
-  `beforeEach`
-  or `beforeAll` that sets the flag, itself or through a helper of the same
-  file it calls, leaves the tests of its scope alone.
+  says something is off and that asserts a query the opposite way from the
+  kept-branch tests beside it, when the title can't be tied to this flag
+  (its `describe` sets another flag too, or what is off is a switch on the
+  page); a test running both branches whose
+  removed part can't be cut apart cleanly and asserts a query the opposite
+  way from the kept branch; and a test that renders both branches with
+  nothing unmounted between them (a second `render`, or a `rerender` passing
+  the kept value) when the half that ran the removed branch asserts a query
+  the opposite way from the kept branch: both trees are in the document at
+  once, so neither half can be cut. Guessing would leave a failing test or
+  delete a passing one.
+* **Named, and left as it is**, listed under "kept tests may describe the
+  off branch; delete by hand if so" for you to check: a test whose title
+  says this flag is off but that asserts nothing; a test whose title says a
+  flag is off but not in words only this flag's key has, in a `describe`
+  that sets this flag and no other ("when the flag is off"), even when an
+  assertion of it opposes the kept branch; and a test that runs the removed
+  branch under a title with no spaces (see above) when no assertion of it
+  opposes the kept branch. A `beforeEach` or `beforeAll` that sets the flag, itself or through
+  a helper of the same file it calls, leaves the tests of its scope alone.
 
-Nothing here judges a test that renders more than once between unmounts,
-sets another flag or hands the key to anything but an override, one in a
-file that sets the flag outside a test or helper (a module mock with a
-boolean in it, a top-level call), or one under a `beforeEach` that sets the
+Nothing else here judges a test that renders more than once between
+unmounts (a `rerender` that gives the flag no value of its own keeps the
+branch it rendered), sets another flag or hands the key to anything but an override, one in a
+file that sets the flag outside a test or helper (a top-level call, or a
+module mock with a literal in it, beyond the two cases above), or one under a `beforeEach` that sets the
 flag. A `const` holding the override (`const FLAGS_ON = { 'k': true }`) is the
 one exception: a test that reads it, directly or through another `const`, is
 left to its title, and the tests that never read it are judged as usual.
@@ -6864,7 +6948,7 @@ mentions the key or a constant holding it (anywhere but the registry entry's
 own key), and nothing in that test file hands the key to code that reads it.
 A comment counts as a mention there, so a comment still naming the key keeps
 such a test file as it is; each test it would have removed is then named
-instead, under "kept tests may still assert the off branch".
+instead, under "kept tests may describe the off branch".
 
 A test about the **kept** branch stays, but its title would go on describing
 a condition that no longer exists. So when the title names the flag by its
@@ -8496,7 +8580,7 @@ reason:
 | `generated-barrel` | a TypeScript or JavaScript import of the constant goes through a file that is gitignored and not in the checkout (a generated barrel), so the chain cannot be followed; generate it before running |
 | `not-a-read` | the name is used for something other than a flag read: a log line, a map entry, a callable reference (`Owner::NAME`), a TypeScript type-only import, an import left with no read to remove, or a TypeScript enum taken as a value off a namespace import of its file (`use(ns.Flags)`) |
 | `rebound` | the reading file binds the same name itself, or an in-repository supertype supplies a member of that name (in Swift, also an enclosing type, an extension of it, or an extension of a protocol it conforms to, declaring a member or generic parameter of the read's first name); or a Python declaring file binds its constant a second time |
-| `other-language` | the constant is mentioned, in a way that can reach it, from a file in another JVM language (Java reading a Kotlin constant, Kotlin reading a Java one, or a Groovy or Scala file reading either), from a Razor, XAML, VB or F# file reading a C# constant, from a Twig, Latte or Smarty template or Symfony YAML or XML configuration reading a PHP constant or enum case, or a read of it that would be resolved sits in another file type of the family than the declaration (a `.tsx` or `.js` file reading a `.ts` constant) and is not rewritten with it: its language is not configured, or another run rewrites the file |
+| `other-language` | the constant is mentioned, in a way that can reach it, from a file in another JVM language (Java reading a Kotlin constant, Kotlin reading a Java one, or a Groovy or Scala file reading either), from a Razor, XAML, VB or F# file reading a C# constant, from a Twig, Latte or Smarty template or Symfony YAML or XML configuration reading a PHP constant or enum case, or a read of it that would be resolved sits in another file type of the family than the declaration (a `.tsx` or `.js` file reading a `.ts` constant) and is not rewritten with it because its language is not configured. When its language is configured but its own run takes the file, the flag is refused instead, naming the file and why its run takes it, since the read would stay while the rest of the flag went. Its run takes it when, in code, it holds the key (a string that is exactly the key; a longer one such as `'my-flag-v2'` does not count), names a key constant another file type declares, or calls a wrapper another file type's run inlines (a bare call, an import of it, or a call through a namespace import; a property named like it, `props.useMyFlag()`, does not count), or when it does not parse and spells any of these anywhere. A comment does not count |
 | `unsupported-form` | a shape outside the table above, such as a fully qualified `pkg.Owner.NAME` or a `?.` qualifier; the name inside a string or string template; a Kotlin named argument; a renaming `require` destructure (`const { NAME: X } = require(...)`), whose pattern would still name the constant after the read is folded; any Java or Kotlin file that spells the name or its owner but cannot be read or parsed; a mention that can reach the constant from a file outside the directory the run transforms, which is never rewritten and so keeps the declaration alive; a `.kts` script; for an enum entry, a nested enum (outside Swift), a Swift implicit member (`.X`) or a Swift read in a module holding an extension of the enum that declares a member named like the accessor, a quoted TypeScript member, a read of an entry inside the file that declares it, a proven accessor called with anything but an empty argument list (`Flags.X.key(arg)`; a call that is not an accessor, such as `.name()`, is `not-a-read`), a Kotlin read through an alias of the enum's import (`F.X.key` under `import pkg.Flags as F`), a TypeScript spelling of the entry outside the table (`Flags["X"]`, `(Flags).X`, `Flags!.X`, `(Flags as T).X`, `const { X } = Flags`), a TypeScript enum taken off anything but a name (`use(require("./flags").Flags)`, `let F = require("./flags").Flags`), or any other use of a TypeScript enum's file or of the enum that hands it on (see Enum entries); any use that hands a TypeScript key constant's module on as an object (see Declared in another file); any use that takes a Java or Kotlin key constant's owner whole, by reflection or as a value (see Declared in another file); a Python import of the declaring module nested in a function or a `try`, or a sole-name import whose private alias is already used in the file (or sits beside a submodule of that name in a package `__init__.py` reader), or a relative one through a package `__init__.py` that is not plain, or one whose line cannot take a comment; a Python declaring file with a star import or a route to its own namespace; a Swift file whose module cannot be read from `Package.swift` or an Xcode project; a Go read under `go` or `defer`, a discarded Go read whose arguments call something or receive from a channel, or any Go read in an external test package that declares a named `Example` function, a parenthesised discarded Go read or one in an `if`, `switch` or `for` header, or a Go example function named after the constant; a Go file that does not parse |
 | `declaration-kept` | Python and Ruby only: a read of the constant that would have been folded, left as it is because another refusal listed beside it keeps the declaration it reads. A Python or Ruby constant can be reassigned, so a kept declaration keeps every read of it in another file, unless, in Python, nothing in the checkout spells a write of it and only mentions of its name keep it (see the note on a kept Python declaration above). For an enum entry, a read left because its file also reads a kept constant, or because an escape listed beside it can change the member's value (see Enum entries) |
 | `enum-unproven` | an enum entry holds the key, but its accessor cannot be proven to return it: more than one constructor, a constructor that writes its own parameter, a non-`final` field or a Kotlin `var`, an entry with a body, a named or computed argument, a TypeScript enum that is not exported directly, is `declare`d or merges with another declaration of its name, a TypeScript object property holding the key whose object and value both lack `as const` (or whose object is `Object.freeze`d), a PHP enum that is not string-backed (pure or `int`), a PHP case whose value is not the key as a plain string (concatenated, interpolated or a constant expression), a PHP enum file that does not parse, a Python enum whose class is nested, has another base, a metaclass, a decorator other than `@unique`, a `value`, `name` or `label` method or one whose name starts with `_` (`__init__`, `__new__`), `_ignore_`, or a member valued by code, a Python enum its own module hands to other code, a Python member whose value is not the key as a plain string, or a Python enum file with a star import or a route to its own namespace, a Dart enum with more than one constructor (a factory or a second generative one), a field with an initializer or assigned twice, an argument that is not the key as a plain string (interpolated or concatenated), the key at a position the constructor does not store, type arguments on the entry, no public accessor of the field, a private enum or entry, a Dart enum in a part or in a file that does not parse, a Dart entry whose NAME is the key and none of whose arguments holds it, listed only when some read in the repository is handed something other than a plain string literal as its key (a variable or computed key, `.name`, the entry itself, or the accessor passed as a value; an entry named like the key in a repository whose reads all pass literal keys is not listed), or a Swift case whose enum (or a type around it) is `private`, `fileprivate`, attributed or inside `#if`, or has a type around it with a supertype, or sits in a file whose module cannot be read or that does not parse, whose clause declares another case or associated values, whose raw type is not `String` (a typealias of it included), whose raw value is not the key as a plain single-line string, whose enum conforms to a protocol outside the list above or may pick up another `rawValue` (any extension in the repository declaring one counts), or could gain members from an attached macro: on an attributed extension anywhere in the repository that extends the enum, a typealias or protocol the repository declares, a type the enum's clause names, `RawRepresentable`, `Encodable`, `Decodable` or a protocol on the list above, or on a member of the enum or of such an extension carrying an attribute outside the built-in list above, or whose switch property is `static`, `private`, `fileprivate`, attributed, inside `#if`, has a setter, is declared in an extension, or has an arm with a binding, `where`, `_` or a name that is not a case of the enum |
@@ -8571,7 +8655,17 @@ every test it sets up on the other branch. A JUnit 5 `@Nested` class whose own
 `@BeforeEach` stubs the value the flag no longer has runs every one of its tests
 on that value, so the whole class is deleted, when nothing else in the
 repository names it (another source, a build or configuration file) and no test
-inside it stubs the read itself:
+inside it stubs the read itself. The same holds for a top-level class that has
+exactly one test (not parameterised or repeated), has no superclass, nested
+class or framework context (Spring's test slices, `MockMvc`), is named nowhere
+else in the repository, and whose `@BeforeEach` stubs the value the flag no
+longer has: that test, and with it the class's file when nothing else is left
+in it, goes with the stub. Whether the test reaches the read is not judged
+(any such judgement can be fooled), so a single test that never touched the flag
+goes too, and a class whose test or helper stubs or resets any mock itself refuses. A re-stub
+hidden in another file's helper is not seen, so a test that depended on one can be deleted with the
+stub. A class with
+several tests, or any of those conditions unmet, still refuses.
 
 * **Java** — Mockito `when(…).thenReturn(…)`, `doReturn(…).when(mock).<read>(…)`
   and `verify(mock[, times(n)]).<read>(…)`; BDDMockito `given(…).willReturn(…)`.
@@ -9447,6 +9541,13 @@ dropping a call or an index is declined as it is in a condition; a property
 read is dropped as it is there. So `items.filter((i) => i.href !== "/compare" || <read>)`
 served **true** loses its `.filter` call.
 
+A literal in the MIDDLE of an `&&` or `||` chain is dropped whatever the other
+operands are, because the chain is read left to right: `project && <read> && <X />`
+served **true** becomes `project && <X />`, and `a || <read> || b` served
+**false** becomes `a || b`. Each operand is still evaluated once, in the same
+order. A literal at the END of the chain (`a && <read>` served **true**) stays,
+since it gives the chain the value `true` where `a` would give `a`'s own.
+
 Two leftovers are removed without a mention, since nothing of yours goes with
 them: a label whose last `break label` or `continue label` the fold removed
 (`no-unused-labels`, and TypeScript's TS7028), and a `static { … }` block the
@@ -9531,6 +9632,18 @@ may be the file's header, or one carrying `@typedef`, `@callback`, `@import`
 or a licence, stays. Whatever the deletion leaves unused goes in turn: a helper
 only it called, and an import only it used. The pull request names each
 function deleted.
+
+A local declared inside a callback with no name (a `describe`, `it` or hook body)
+goes when the removal took its last use, as long as the file declares that name
+exactly once before and once after the removal. A helper such as
+`const renderPage = () => render(<Page />)` is deleted whatever its body calls,
+since creating a function runs none of it. In a file with JSX that is not proven
+to use the automatic runtime, a Testing Library import (`cleanup`, `render`,
+`screen`, …) that a deleted or trimmed test left unused is removed from an import
+that keeps other names; any other package's names stay, as does a name a `@jsx`
+pragma or compiler option gives as the factory. A local with that name (`const h =
+…` under `jsxFactory: "h"`) stays too, since each element still calls it, and so does a
+function-valued local in a file that spells `eval` or the `Function` constructor.
 
 Deleting a whole import statement can also stop its module from loading in
 this file. That matters when loading the module does work, such as creating a
@@ -12284,7 +12397,7 @@ means no PR.
 | A **pattern guard** in Java or C# — `case String s when <read> ->`, `{ IsVip: true } when <read> => …` | Where the flag serves **false** the arm is removed when another arm follows it (a Java arrow rule or a C# switch-expression arm). Where it serves **true**, both compilers read `when true` as no guard at all, so the pattern now covers every value a later case with the same or a narrower pattern would match, and that case no longer compiles. A later case with the very same pattern, guarded or not, could never run, so it is deleted (a Java arrow rule or a C# switch-expression arm). The flag is **refused** when any other case besides the catch-all (`default`, `_`) still follows a guard served true, and in Java when a `case … when <read>:` label (colon form) is left with either literal, since `javac` rejects a constant guard there |
 | A PHP read **inside string interpolation** (`"mode={$client->boolVariation('KEY', $ctx, false)}"`, or the same in a heredoc) | **no change** to that read: PHP's `{$...}` needs a variable after the brace, so a literal cannot take the call's place, and folding it would print the text `{true}`. Other reads in the file are still rewritten, the pull request reports the file as still mentioning the flag, and a key constant that read uses is kept |
 | A **Python read bound to a name outside a function** (`use_legacy = <read>` at module or class level) | **the whole flag is refused**. Inside a function the binding is removed and its references replaced with the literal; at module or class level that name is public API, and the modules importing it do not contain the flag key, so they are never in the candidate set — this tool cannot see them, let alone update them. Leaving `use_legacy = True` standing would be permanent, since the flag key is gone from the file. Move the read inside the function that uses it, fix it by hand, or add the key to `ignore` |
-| A **Python read stored into an attribute** (`self.old_checkout = <read>`) | **the whole flag is refused**, with a reason that names the attribute. The attribute's readers (`if self.old_checkout:`) can be in other methods, subclasses, other modules or templates, and none of them is folded. Store the read in a local or a dict entry, or fix it by hand. A read stored into an entry (`context["old_checkout"] = <read>`) is a complete fold and becomes `context["old_checkout"] = True` |
+| A **Python read stored into an attribute** (`self.old_checkout = <read>`) | **the whole flag is refused**, with a reason that names the attribute. The attribute's readers (`if self.old_checkout:`) can be in other methods, subclasses, other modules or templates, and none of them is folded. Store the read in a local or a dict entry, or fix it by hand. **The exception** is a private attribute (one leading underscore) assigned once, as a plain statement of `__init__` or of a method `__init__` calls as `self.<method>()`, in a plain top-level class (no decorator, base class or `__slots__`) whose every read is `self.<name>` inside that class: the reads become the literal and the assignment is deleted. The name must appear nowhere else in the checkout: every text file counts, whatever its suffix (notebooks, stubs, docs, templates, JSON) and ignored files included, in any string or comment; binary files are skipped and undecodable text is read with the bad bytes replaced. None of `getattr`, `setattr`, `delattr`, `hasattr`, `attrgetter`, `__setattr__`, `__getattribute__`, `__dict__`, `vars(` or `dir(` may appear as a token in the class's file or in any file that names the class. Dynamic access (`getattr` and `setattr` included) in a file that never names the class, reaching an instance it was handed, is not seen. A read that ran before the store used to raise `AttributeError` and now sees the literal. A read stored into an entry (`context["old_checkout"] = <read>`) is a complete fold and becomes `context["old_checkout"] = True` |
 
 ### Known gaps
 
@@ -12518,10 +12631,27 @@ means no PR.
   that line: the comment explained a line that is gone. Directly above means
   an own-line comment with no blank line between. Below a read or a variable
   there must be a blank line, the end of the block or the end of the file,
-  or the comment may describe the next statement too. Registry entries sit on
+  or the comment may describe the next statement too. Unless, in TypeScript
+  and JavaScript, the comment names what the deleted statement declared: it
+  spells a name the statement declares (not one it only reads), whole, or the flag key's words
+  as a run (`environment compare` for `web-environment-compare`), and it
+  spells nothing the next statement is called and speaks of one thing, and the
+  comment is exactly one plain sentence: it starts with a capital letter or the
+  declared name, and holds none of `@ # = : ; /`, `&`, a comma, a dash, a bare `and`, `or`,
+  `plus`, `then`, `with` or `followed` (a parenthesised issue number is set aside first).
+  A registry entry's comment may run to several sentences, and say `and`, when every
+  sentence names the entry's key words and none names another key of the table
+  or speaks of several things. Any other
+  comment stays and is listed. A word
+  the two merely share is not a name, and a comment that lists things (a colon
+  before a list, `then`, a comma before `and`), speaks of several (`both`,
+  `these`, `flags`) or reads as a heading is kept. A comment with a tool
+  directive on any of its lines (`eslint-…`, `global`, `exported`, `v8 ignore`,
+  `istanbul`, `prettier-ignore`, a webpack magic comment …) is always kept. Registry entries sit on
   adjacent lines, so an entry's comment also goes when the next entry has a
   comment of its own. When the next entry follows without one, the comment
-  may be about both, so it is kept and listed. Each removed comment appears
+  may be about both, so it is kept and listed, unless it passes the same
+  test against the two entries' keys. Each removed comment appears
   in full in the pull request. A comment above any other statement the run
   deletes is kept and listed, unless it describes the flag's state ("while
   the flag is off") or is a paragraph of its own: a plain comment (not a doc

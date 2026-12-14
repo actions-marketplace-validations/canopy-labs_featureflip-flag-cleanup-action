@@ -72,6 +72,7 @@ import tempfile
 import tomllib
 from collections import Counter
 import contextlib
+import contextvars
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -151,6 +152,7 @@ from flag_cleanup import (
     report_paths,
     residue,
     ruby_guard_methods,
+    python_attribute_fold,
     ruby_ivar_fold,
     ruby_owner_reach,
     source_index,
@@ -855,10 +857,12 @@ def _candidate_files_for(
     another of them that shares this one's key-constant family (a ``.tsx``
     reader of a ``.ts`` constant) is included as well, when no other run of
     the family can rewrite it: it must not name the key itself, nor a constant
-    declared in a file of another configured member of the family. Either
-    would make it a candidate of that run too, and a file rewritten by two
-    runs comes out depending on which ran first. Left out, it is reported as
-    the reason the declaration stays.
+    declared in a file of another configured member of the family, in code.
+    Either would make that run rewrite its reads too, and a file whose reads
+    two runs rewrite comes out depending on which ran first. A comment is
+    prose (see :func:`_sibling_hold`): its own run only tidies the comment,
+    which gives the same file in either order. Left out, its read stays, so
+    the transform refuses the flag (:func:`_refuse_unrewritten_readers`).
 
     With ``inline_wrappers``, a file of this language that calls a member
     which may be a keyless wrapper of this flag (one whose whole body is a
@@ -922,6 +926,10 @@ def _candidate_files_for(
                 text = Path(mention).read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 continue  # never admitted; the wrapper pass reports it
+            # Whole text, comments included: a declaration file that names the
+            # key in a comment is its own run's, and one file edited by two runs
+            # comes out depending on which ran first (see :func:`_sibling_hold`
+            # for why a key constant's reader is judged on its code instead).
             if _names_key(text, flag_key, mention):
                 continue  # its own run rewrites it
             if _claimed(claims, root, siblings, flag_key, accessors, True).search(text):
@@ -995,9 +1003,23 @@ def _claimed_by_siblings(
     A wrapper may be declared in a file that only reads a key constant, so the
     names come from the member's own readers too (:func:`_own_candidates`).
     """
-    names: set[str] = set()
+    constants, wrapper_names = _sibling_claims(root, siblings, flag_key, accessors, wrappers)
+    return constants | wrapper_names
+
+
+def _sibling_claims(
+    root: Path,
+    siblings: Iterable[str],
+    flag_key: str,
+    accessors: tuple[str, ...],
+    wrappers: bool,
+) -> tuple[set[str], set[str]]:
+    """:func:`_claimed_by_siblings` as its two halves: the key constants the
+    other members declare, and (with ``wrappers``) their candidate wrappers."""
+    constants: set[str] = set()
+    wrapper_names: set[str] = set()
     for other in siblings:
-        names |= _key_const_names(
+        constants |= _key_const_names(
             _candidate_files(
                 root, _LANGUAGES[other].extensions, flag_key, _LANGUAGES[other].excludes
             ),
@@ -1005,10 +1027,10 @@ def _claimed_by_siblings(
             flag_key,
         )
         if wrappers:
-            names |= wrapper_inline.candidate_names(
+            wrapper_names |= wrapper_inline.candidate_names(
                 _own_candidates(root, other, flag_key), other, flag_key, accessors
             )
-    return names
+    return constants, wrapper_names
 
 
 def _candidate_files_without_wrappers(
@@ -1057,16 +1079,163 @@ def _candidate_files_without_wrappers(
         except (OSError, UnicodeDecodeError):
             continue  # never a reader; the resolution refuses it on its own
         if sibling:
-            if _names_key(text, flag_key, mention):
-                continue  # its own run rewrites it
-            if _claimed(claims, root, siblings, flag_key, accessors, wrappers).search(text):
-                continue  # a reader in another run of the family as well
+            held = _sibling_hold(text, mention, flag_key, *_split_claims(claims, root, siblings, flag_key, accessors, wrappers))
+            _SIBLING_HOLDS[(language, flag_key, os.path.realpath(mention))] = held
+            if held:
+                continue  # its own run, or another of the family, takes it as well
         # Spelled under `repo_dir` like every other candidate, so a summary's
         # path and the snapshot's agree however `repo_dir` was written.
         if root.is_dir():
             mention = str(root / os.path.relpath(mention, resolved_root))
         extra.append(mention)
     return found + sorted(set(extra))
+
+
+#: Why a sibling reader was left out of a run, judged on its text when the
+#: run's candidates were chosen: ``(language, flag key, real path) -> reason``
+#: (``None`` when admitted). Another run of the family may rewrite the file
+#: before this run refuses it, so :func:`_refuse_unrewritten_readers` reports
+#: the reason recorded here rather than one read again from disk.
+_SIBLING_HOLDS: dict[tuple[str, str, str], str | None] = {}
+
+
+def _split_claims(
+    claims: dict[tuple[str, ...], re.Pattern[str]],
+    root: Path,
+    siblings: Iterable[str],
+    flag_key: str,
+    accessors: tuple[str, ...],
+    wrappers: bool,
+) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """:func:`_sibling_claims` as two patterns, computed once per ``claims``."""
+    key = ("split", *siblings, str(wrappers))
+    if key not in claims:
+        constants, wrapper_names = _sibling_claims(root, siblings, flag_key, accessors, wrappers)
+        claims[key] = cross_file_keys.mention_pattern(constants)
+        claims[(*key, "wrappers")] = cross_file_keys.mention_pattern(wrapper_names)
+    return claims[key], claims[(*key, "wrappers")]
+
+
+def _sibling_hold(
+    text: str,
+    path: str,
+    flag_key: str,
+    constants: re.Pattern[str],
+    wrapper_names: re.Pattern[str],
+) -> str | None:
+    """Why another run of the family takes ``path``, a sibling reader of this
+    run's key constant, so this run must leave it; ``None`` when none does.
+
+    Judged on the file's code. A comment spelling the key or a sibling's
+    constant is prose, which no run rewrites for the read: the file's own run
+    only tidies the comment, and the read of a constant another file type
+    declares is this run's alone. Counted, it kept such a reader out of every
+    run that can fold it, and the read stayed while the rest of the flag went.
+    A file that does not parse is judged on its whole text, any spelling
+    counting, as before.
+
+    Each reason is one :func:`_refuse_unrewritten_readers` reports, so it says
+    what was found: the key itself (:func:`_holds_key`), a constant another
+    file type declares, or a call of a wrapper another file type's run inlines
+    (:func:`_calls_wrapper`).
+    """
+    if not path.endswith(_TS_FAMILY_SUFFIXES):
+        # Another family (Ruby's views): judged on the whole text, as before.
+        if _names_key(text, flag_key, path):
+            return f"holds the key `{flag_key}`"
+        hit = constants.search(text) or wrapper_names.search(text)
+        return None if hit is None else f"names `{hit.group(0)}`, which another file type's run takes"
+    code = _without_comments(text, _ts_grammar(path))
+    if code is None:
+        # Nothing of it can be told apart, so any spelling counts.
+        hit = constants.search(text) or wrapper_names.search(text)
+        if _names_key(text, flag_key, path):
+            return f"could not be parsed, and spells the key `{flag_key}`"
+        return None if hit is None else f"could not be parsed, and spells `{hit.group(0)}`, which another file type's run takes"
+    if _holds_key(code, flag_key, path):
+        return f"holds the key `{flag_key}` in code"
+    if hit := constants.search(code):
+        return f"names `{hit.group(0)}`, a key constant another file type declares"
+    if name := _calls_wrapper(code, wrapper_names):
+        return f"calls `{name}`, a wrapper another file type's run inlines"
+    return None
+
+
+def _ts_grammar(path: str) -> str:
+    return "tsx" if path.endswith((".tsx", ".jsx", ".js", ".mjs", ".cjs")) else "ts"
+
+
+def _holds_key(code: str, flag_key: str, path: str) -> bool:
+    """Whether ``code`` holds ``flag_key`` the way a run that rewrites it
+    needs: in the TypeScript family, a string literal whose whole value is the
+    key, or for a key spelled like a name, that name as a whole token.
+
+    :func:`_names_key` asks the coarser question every candidate scan asks
+    (could the file change at all?) and matches any substring, so a reader
+    holding ``'k-flag-v2'`` counted as holding ``k-flag``. Nothing of its own
+    run rewrites such a file for the key, and leaving it out of the run that
+    can fold its read kept that read while the rest of the flag went.
+    """
+    if not _names_key(code, flag_key, path):
+        return False
+    code = ts_barrels.without_specifiers(code, path)
+    if re.search(r"""(['"`])%s\1""" % re.escape(flag_key), code):
+        return True
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*", flag_key):
+        return False
+    if ts_key_names.aliased(flag_key):
+        code = ts_key_names.without_names(code, path)
+    return re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(flag_key), code) is not None
+
+
+#: ``import * as X``, ``import X from``/``import X, {...} from``, and
+#: ``X = require(...)``: a binding whose member can be a module's export.
+_MODULE_BINDING = re.compile(
+    r"\bimport\s+(?:type\s+)?(?:\*\s*as\s+([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*)\s*(?:,|\bfrom\b))"
+    r"|\b([A-Za-z_$][\w$]*)\s*=\s*require\s*\("
+)
+#: A statement binding names from another module: an import, a re-export, or
+#: a ``require`` destructured.
+_MODULE_STATEMENT = re.compile(
+    r"\b(?:import|export)\b[^;]*?\bfrom\s*['\"`][^'\"`]*['\"`]"
+    r"|\bimport\s*\{[^}]*\}\s*=|\{[^{}]*\}\s*=\s*require\s*\("
+)
+_MEMBER_OBJECT = re.compile(r"([A-Za-z_$][\w$]*)\s*\??\.\s*\Z")
+_CALL_AFTER = re.compile(r"\s*(?:<[^<>()]*>\s*)?\(")
+
+
+def _calls_wrapper(code: str, wrapper_names: re.Pattern[str]) -> str | None:
+    """The first wrapper of ``wrapper_names`` that ``code`` calls or binds.
+
+    What counts: a bare call (``useIsOn(``), the name bound from another
+    module (an import or re-export of it), and a call of it as a member of a
+    module binding (``hooks.useIsOn(`` after ``import * as hooks``). A
+    member access off anything else (``props.useIsOn``) reads a property
+    that only shares the wrapper's name, and so does a property or type
+    member named like it: the wrapper's run rewrites none of them.
+    """
+    # The bindings only: a module specifier (`'./useIsOn'`) is a path.
+    bound = {
+        name
+        for statement in _MODULE_STATEMENT.finditer(code)
+        for name in wrapper_names.findall(re.sub(r"(['\"`])[^'\"`]*\1", "", statement.group(0)))
+    }
+    modules: set[str] | None = None
+    for hit in wrapper_names.finditer(code):
+        name = hit.group(0)
+        if name in bound:
+            return name
+        if not _CALL_AFTER.match(code, hit.end()):
+            continue
+        before = code[max(0, hit.start() - 200):hit.start()]
+        if re.search(r"\??\.\s*\Z", before) is None:
+            return name
+        if modules is None:
+            modules = {n for m in _MODULE_BINDING.finditer(code) for n in m.groups() if n}
+        owner = _MEMBER_OBJECT.search(before)
+        if owner is not None and owner.group(1) in modules:
+            return name
+    return None
 
 
 def _key_const_names(paths: Iterable[str], language: str, flag_key: str) -> set[str]:
@@ -1264,6 +1433,8 @@ def _candidate_files(
 
 
 _TS_FAMILY_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+#: The runs of the TypeScript family (:func:`cross_file_keys.family`).
+_TS_FAMILY_RUNS = frozenset({"ts", "tsx", "js"})
 
 
 def _names_key(text: str, flag_key: str, path: str) -> bool:
@@ -2129,8 +2300,13 @@ def transform_flag(
     negated_accessors: tuple[str, ...] = (),
     member_accessors: tuple[tuple[str, str], ...] = (),
     ready_members: tuple[tuple[str, str], ...] = (),
+    languages: tuple[str, ...] = (),
 ) -> TransformOutcome:
     """Remove ``flag_key`` from the code under ``repo_dir`` and return a diff.
+
+    ``languages`` is every language of the run, as :func:`candidate_files` was
+    told: a proven reader of a key constant in one of them that this pass was
+    not handed is one no pass can rewrite (see :func:`_refuse_unrewritten_readers`).
 
     ``member_accessors`` names the accessors that return an object whose
     member holds the flag's value (``useBooleanFlag.value``), TypeScript and
@@ -2209,7 +2385,7 @@ def transform_flag(
         flag_maps if language in _FLAG_MAP_LANGUAGES else ()
     ), ts_member_reads.declaring(
         member_accessors if language in ("ts", "tsx", "js") else (), ready_members
-    ):
+    ), _running_languages(languages):
         try:
             try:
                 return _transform_flag(
@@ -2572,6 +2748,22 @@ def _holder_named_like_key(repo_dir: str, language: str, flag_key: str) -> Itera
     named = language in ("ts", "tsx", "js") and ts_key_names.named_like_holder(repo_dir, flag_key)
     with ts_key_names.declaring((flag_key,) if named else ()):
         yield
+
+
+#: Every language of the run (:func:`transform_flag`'s ``languages``); empty
+#: when the caller did not say, and then no reader is refused for want of one.
+_RUN_LANGUAGES: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "flag_cleanup_run_languages", default=frozenset()
+)
+
+
+@contextlib.contextmanager
+def _running_languages(languages: Iterable[str]) -> Iterator[None]:
+    token = _RUN_LANGUAGES.set(frozenset(languages))
+    try:
+        yield
+    finally:
+        _RUN_LANGUAGES.reset(token)
 
 
 class _NoReadFolded(Exception):
@@ -4289,6 +4481,16 @@ def _transform_flag_attempt(
             for text in ruby_ivar_fold.kept_assignments(s.original_content, s.content)
         )
 
+    # A private Python attribute the run folded at its reads and deleted
+    # (:mod:`flag_cleanup.python_attribute_fold`): named, with the reads it folded.
+    if language == "python":
+        bindings = bindings + tuple(
+            (os.path.relpath(s.path, repo_dir), python_attribute_fold.REMOVED_KIND, text)
+            for s in summaries
+            if s.path.endswith(".py") and s.original_content != s.content
+            for text in python_attribute_fold.removed_attributes(s.original_content, s.content, s.path)
+        )
+
     # Comments beside the changes that describe a flag's state without naming
     # it ("while the flag is off"): reported, never edited. After every edit,
     # so the lines named are the ones that stay on disk.
@@ -4670,6 +4872,7 @@ def _transform_flag_attempt(
                 str(f.path) for f in source_index.files(repo_dir, (".java", ".kt", ".kts"))
                 if str(Path(f.path).resolve()) not in listed
             ]
+        originals = {os.path.abspath(s.path): s.original_content for s in changed}
         for path in [*paths, *extra] if folded else ():
             if path in unprocessable or path in reasons:
                 continue
@@ -4680,6 +4883,7 @@ def _transform_flag_attempt(
             left = mock_stubs.undecided(
                 text, "java" if path.endswith(".java") else "kt", flag_key, accessors,
                 key_texts.get(path, frozenset()), names, treatment, folded_callees,
+                repo_dir=repo_dir, originals=originals,
             )
             if left is not None:
                 reasons[path] = (
@@ -7651,6 +7855,71 @@ def _proven_readers(
     return [by_resolved[r] for r in sorted(resolution.readers) if r in by_resolved]
 
 
+def _refuse_unrewritten_readers(
+    resolution: cross_file_keys.Resolution,
+    covered: Iterable[str],
+    repo_dir: str,
+    language: str,
+    flag_key: str,
+    accessors: tuple[str, ...] = (),
+) -> None:
+    """Refuse the flag when a proven reader of a configured sibling file type
+    (a ``.tsx`` reader of a ``.ts`` key constant) is not one this pass rewrites.
+
+    Only this pass folds a read of a constant its own file type declares, and
+    :func:`candidate_files` leaves such a reader to its own pass when that file
+    also holds the key, or a constant another file type declares, in code. Its
+    own pass rewrites the rest of the file but not this read, which then stays
+    while the flag's other reads, overrides and tests go: a partial removal.
+    A reader of a file type the run does not configure stays the user's to
+    leave, reported as the reason the declaration is kept, as before; so does
+    every reader when the caller did not name the run's languages.
+
+    Only the TypeScript family's runs refuse. Ruby and ERB form a family too,
+    but a view left to the ERB run is the partial removal it always was
+    (reported, the declaration kept); that is a separate decision.
+    """
+    if language not in _TS_FAMILY_RUNS:
+        return
+    configured = _RUN_LANGUAGES.get()
+    others = (cross_file_keys.family(language) & configured) - {language}
+    if not others:
+        return
+    rewritten = {str(Path(p).resolve()) for p in covered}
+    stuck: dict[str, str] = {}
+    patterns: tuple[re.Pattern[str], re.Pattern[str]] | None = None
+    for path, refs in sorted(resolution.readers.items()):
+        if path in rewritten or not any(_language_spec(o).owns(path) for o in others):
+            continue
+        if patterns is None:
+            wrappers = wrapper_inline.profile(language) is not None
+            patterns = tuple(  # type: ignore[assignment]
+                cross_file_keys.mention_pattern(names)
+                for names in _sibling_claims(Path(repo_dir), sorted(others), flag_key, accessors, wrappers)
+            )
+        why = _SIBLING_HOLDS.get((language, flag_key, os.path.realpath(path)))
+        if why is None:
+            try:
+                why = _sibling_hold(Path(path).read_text(encoding="utf-8"), path, flag_key, *patterns)
+            except (OSError, UnicodeDecodeError):
+                why = "could not be read"
+        names = ", ".join(f"`{n}`" for n in sorted({r.member for r in refs}))
+        stuck[path] = (
+            f"reads the flag through {names}, which only the {_language_spec(language).display_name} "
+            "pass can fold, but this pass was not handed the file"
+            + (f": it {why}, so its own pass takes it and keeps that read" if why else ", so the read would stay")
+        )
+    if stuck:
+        raise UnsafeRewriteError(
+            f"the {_language_spec(language).display_name} transform refused flag {flag_key!r}: a reader "
+            "of its key constant would keep its read ("
+            + "; ".join(f"{os.path.relpath(path, repo_dir)}: {why}" for path, why in stuck.items()) + ")",
+            refused=sorted(stuck),
+            discarded=[],
+            reasons=stuck,
+        )
+
+
 def _resolve_cross_file(
     repo_dir: str,
     language: str,
@@ -7727,6 +7996,7 @@ def _resolve_cross_file(
     # The readers this run rewrites. Kotlin's are covered by the pre-pass's
     # external keys, which `_transform_flag` builds from exactly `proven`.
     covered = proven if language == "kt" else reader_paths
+    _refuse_unrewritten_readers(resolution, covered, repo_dir, language, flag_key, accessors)
     # Every other proven reader -- one in another file type of the family, or
     # outside the files handed to the transform -- keeps its read, so it keeps
     # the declaration, and is reported as the reason.
@@ -8672,8 +8942,13 @@ _MAX_MARKER_ROUNDS = 5
 def _inline_python_bindings(
     before: str, after: str, marker: str, *, language: str, path: str | None = None, repo_dir: str | None = None
 ) -> str:
-    del language, path, repo_dir  # one grammar; the signature matches the TypeScript inliner's
-    return inline_literal_bindings(before, after, marker)
+    del language  # one grammar; the signature matches the TypeScript inliner's
+    inlined = inline_literal_bindings(before, after, marker)
+    if inlined != after or path is None or repo_dir is None:
+        return inlined
+    # A private attribute the fold bound to a literal, when nothing outside its
+    # class can see it (:mod:`flag_cleanup.python_attribute_fold`).
+    return python_attribute_fold.inline_attribute_reads(before, after, marker, path=path, repo_dir=repo_dir)
 
 
 def _inline_ts_bindings(
@@ -10410,22 +10685,27 @@ def _summaries_to_diff(summaries, repo_dir: str) -> str:
         gone = file_deletion.deleted(summary)
         if before == after and not gone:
             continue
-        rel = report_paths.shown(summary.path, root)
-        # A deleted file is spelled the way git spells one: its new side is
-        # /dev/null. An empty file has no hunk, so its headers stand alone.
-        tofile = "/dev/null" if gone else f"b/{rel}"
-        diff = list(
-            difflib.unified_diff(
-                _lines(before),
-                _lines(after),
-                fromfile=f"a/{rel}",
-                tofile=tofile,
-            )
-        )
-        if not diff:
-            diff = [f"--- a/{rel}\n", f"+++ {tofile}\n"]
-        chunks.append("".join(_terminated(diff)))
+        chunks.append(file_diff(report_paths.shown(summary.path, root), before, after, gone=gone))
     return "".join(chunks)
+
+
+def file_diff(rel: str, before: str, after: str, *, gone: bool = False) -> str:
+    """The unified diff of one file, ``rel`` from the repository root, taking
+    ``before`` to ``after`` (or deleting it, with ``gone``)."""
+    # A deleted file is spelled the way git spells one: its new side is
+    # /dev/null. An empty file has no hunk, so its headers stand alone.
+    tofile = "/dev/null" if gone else f"b/{rel}"
+    diff = list(
+        difflib.unified_diff(
+            _lines(before),
+            _lines(after),
+            fromfile=f"a/{rel}",
+            tofile=tofile,
+        )
+    )
+    if not diff:
+        diff = [f"--- a/{rel}\n", f"+++ {tofile}\n"]
+    return "".join(_terminated(diff))
 
 
 #: What git prints for a file whose final line carries no terminator. Emitted

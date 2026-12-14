@@ -350,6 +350,11 @@ class Plan:
     read_files: set[str] = field(default_factory=set)
     #: Route modules that only re-export.
     barrels: set[str] = field(default_factory=set)
+    #: Modules on the route or a hook's route only because they re-export one
+    #: of its modules (:func:`_reexporters`), never on a read's own import
+    #: chain: a test reaches the client's objects through one, but a module
+    #: mock replaces one by its resolved id alone (:func:`_mock_misses_reads`).
+    reexported: set[str] = field(default_factory=set)
     #: Modules a read reaches only through a React hook (``useFlag(...)``,
     #: ``useFlags().isEnabled(...)``): the provider a test renders chooses
     #: what the hook returns, and the key it spells is the pin passes'. A mock
@@ -512,10 +517,12 @@ def plan(
                     found.readers.add((file.path, holder))
     finally:
         wt.recording(files, None)
+    chains = found.route.modules | found.hooks  # what the reads themselves import through
     found.barrels = _reexporters(found.route.modules, repo_dir, files)
     found.route.modules |= found.barrels
     found.hooks -= found.route.modules
-    found.hooks |= _reexporters(found.hooks, repo_dir, files) - found.route.modules
+    hook_barrels = _reexporters(found.hooks, repo_dir, files) - found.route.modules
+    found.hooks |= hook_barrels
     declared: dict[str, set[str]] = {}
     for d in resolution.declarations:
         names = declared.setdefault(str(Path(d.module or d.path).resolve()), set())
@@ -525,6 +532,8 @@ def plan(
     for barrel in _reexporters(set(declared), repo_dir, files):
         declared.setdefault(barrel, set()).update(n for names in declared.values() for n in names)
     found.keys = declared
+    # A key's barrels stay: no walk records which one a read imports its key through.
+    found.reexported = (found.barrels | hook_barrels) - chains - set(declared)
     return found
 
 
@@ -2850,6 +2859,13 @@ class _Context:
     kept: str | None = None
     #: :attr:`Plan.carriers`.
     carriers: dict[str, set[str]] = field(default_factory=dict)
+    #: :attr:`Plan.reexported`.
+    reexported: set[str] = field(default_factory=set)
+    #: :attr:`Plan.read_files`.
+    read_files: set[str] = field(default_factory=set)
+    #: :func:`_read_closure` per run environment, and (``"imports"``) whether
+    #: a manifest declares subpath imports (:func:`_may_name_a_file`).
+    closures: dict = field(default_factory=dict)
 
     def kind(self, module: str) -> str:
         """``client`` (any use but a read drives it), ``hook`` or ``key`` (only
@@ -3324,6 +3340,8 @@ def _module_mocks(file: ts_scope.File, ctx: _Context, api: _MockApi) -> list[tup
         module = ctx.module(spec, file.path)
         if module is None:
             continue
+        if _mock_misses_reads(module, spec, arguments, file, ctx):
+            continue
         allowed = _keyless_exports(module, ctx) if ctx.kind(module) == "key" else None
         if (method in _FACTORY_MOCKS or spelled) and _factory_spares(
             arguments, ctx.names, api, ctx.accessors, ctx.kept, spec, file, ctx.repo_dir, ctx.aliases, allowed
@@ -3334,6 +3352,322 @@ def _module_mocks(file: ts_scope.File, ctx: _Context, api: _MockApi) -> list[tup
         ):
             continue  # an automock keeps a string export's value (`ts_key_mocks`)
         found.append((node, module))
+    return found
+
+
+def _mock_misses_reads(module: str, spec: str | None, arguments: list[Node], file: ts_scope.File, ctx: _Context) -> bool:
+    """Whether a module mock of ``module`` cannot reach any read: ``module``
+    only re-exports a route module, no read imports through it, and the mock
+    never hands on the original.
+
+    A runner mocks a module by its resolved id (vitest's ``vi.mock``, Jest's
+    registry by path), so a mock of ``lib/index.ts`` replaces what a test
+    loads from the barrel, never the ``./useFlag`` a reader imports directly.
+    Sound only when both hold:
+
+    * the mock makes its module out of nothing (:func:`_mock_from_nothing`):
+      the original barrel holds the client's own objects, and a factory given
+      it can spy on them or write through them;
+    * no module the read runs loads the barrel (:func:`_read_closure`): a
+      hook or client that imports from its own barrel, or a runner alias
+      that sends a reader's specifier to it, gets the mock too.
+
+    A runner alias can also make the mocked specifier name another file than
+    the resolver read, so the mock's own specifier must load this barrel."""
+    if module not in ctx.reexported or spec is None or not _mock_from_nothing(arguments, module):
+        return False
+    for alias in ctx.aliases:
+        applied = _apply(alias, spec)
+        if applied is None:
+            continue
+        if applied is True or str(Path(applied).resolve()) != module:
+            return False
+    from flag_cleanup import source_bytes, ts_mock_env
+
+    text = source_bytes.of(file.root).decode("utf-8", "replace")
+    runs = ts_mock_env.environment(ctx.repo_dir, bool(_VITEST_TEST.search(text)))
+    if _UNKNOWN in runs.findings or _load_target(file.path, spec, ctx.repo_dir, runs) != module:
+        return False
+    key = id(runs)
+    if key not in ctx.closures:
+        ctx.closures[key] = _read_closure(ctx, runs)
+    closure = ctx.closures[key]
+    return closure is not None and module not in closure
+
+
+#: A factory that spells one of these may load the module it replaces (or
+#: any other): ``importOriginal``, the runners' loaders, ``require``,
+#: ``import()``, or ``arguments`` (a parameter by another name).
+_FACTORY_LOADS = re.compile(
+    r"(?<![\w$])(?:importOriginal|importActual|requireActual|importMock|requireMock|require|arguments)(?![\w$])"
+    r"|(?<![\w$.])import\s*\("
+)
+
+
+def _mock_from_nothing(arguments: list[Node], module: str) -> bool:
+    """Whether a module mock builds its module without the original: no
+    factory and no ``__mocks__`` file beside the module (an automock replaces
+    every export), or a factory taking no parameter that loads nothing. An
+    options object (``{ spy: true }`` keeps the originals) does not."""
+    if len(arguments) == 1:
+        path = Path(module)
+        return not any((path.parent / "__mocks__" / (path.stem + s)).is_file() for s in _CODE_SUFFIXES)
+    if len(arguments) != 2:
+        return False
+    factory = _stripped(arguments[1])
+    if factory is None or factory.type not in ("arrow_function", "function_expression", "function"):
+        return False
+    parameters = factory.child_by_field_name("parameters")
+    if factory.child_by_field_name("parameter") is not None or (parameters is not None and parameters.named_child_count):
+        return False
+    return not _FACTORY_LOADS.search(_text(factory))
+
+
+def _read_closure(ctx: _Context, runs) -> set[str] | None:
+    """Every module of the checkout the reads may run: from each file holding
+    a read and each client, hook and key module, transitively, every module
+    one of :func:`_literal_loads` names. ``None`` when a file cannot be read,
+    a load cannot be judged, or the walk passes :data:`_ANSWER_REACH`.
+
+    Sound by construction rather than by syntax: every string a closure file
+    spells that names a module counts as a load of it, whatever surrounds it,
+    so no load form (``import x = require()``, ``module.require``, a lazy
+    ``require`` in a function, a URL handed to a worker) can hide one."""
+    files = ts_scope.Files(ctx.repo_dir)
+    found: set[str] = set()
+    starts = ctx.read_files | ((ctx.modules | ctx.hooks | set(ctx.keys)) - ctx.reexported)
+    if any(m.startswith("?") for m in starts):
+        return None
+    queue = sorted(starts)
+    seen: set[str] = set()
+    while queue:
+        target = queue.pop()
+        if target in seen:
+            continue
+        seen.add(target)
+        if len(seen) > _ANSWER_REACH:
+            return None
+        text = _read(target)
+        loaded = files.file(target, text) if text is not None else None
+        if loaded is None:
+            return None
+        loads = _literal_loads(loaded, ctx, runs)
+        if loads is None:
+            return None
+        for load in loads:
+            found.add(load)
+            queue.append(load)
+    return found
+
+
+#: Loaders that, given anything but a plain literal, may load any module.
+_COMPUTED_LOADERS = frozenset({"require", "importScripts", "createRequire"})
+#: A specifier that may name a file: relative, absolute, or a common alias
+#: prefix (``@/``, ``~/``, a ``#`` subpath import).
+_PATH_LIKE = re.compile(r"^(?:\.|/|@/|~/|#)")
+#: Strings that never name a module the barrel could match outside a load
+#: position: a key path's separator, a parent marker, a root route.
+_NOT_A_SPECIFIER = frozenset({".", "..", "/"})
+#: The runners' loaders reached as a member call, whose literal argument loads.
+_MEMBER_LOADERS = re.compile(r"\.\s*(?:importActual|requireActual|importMock|requireMock)\s*(?:<[\s\S]*>)?$")
+_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|(\r\n|[\s\S]))")
+_SIMPLE_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v", "0": "\0"}
+
+
+def _unescape(raw: str) -> str:
+    """The value of a JavaScript string's source text (escapes decoded)."""
+
+    def one(match: re.Match[str]) -> str:
+        hex2, braced, hex4, other = match.groups()
+        code = hex2 or braced or hex4
+        if code is not None:
+            return chr(int(code, 16)) if int(code, 16) <= 0x10FFFF else ""
+        if other in ("\n", "\r", "\r\n", "\u2028", "\u2029"):
+            return ""  # a line continuation
+        return _SIMPLE_ESCAPES.get(other, other)
+
+    return _ESCAPE.sub(one, raw)
+
+
+def _literal_value(node: Node) -> str | None:
+    """The value of a string literal or a template without substitutions,
+    else ``None``."""
+    if node.type == "string":
+        return _unescape(_text(node)[1:-1])
+    if node.type == "template_string" and not any(c.type == "template_substitution" for c in node.named_children):
+        return _unescape(_text(node)[1:-1])
+    return None
+
+
+def _plain_literal_call(call: Node | None) -> bool:
+    """Whether ``call`` passes exactly one argument, a plain literal."""
+    if call is None or call.type != "call_expression":
+        return False
+    arguments = mock_stubs.ts_arguments(call)
+    return len(arguments) == 1 and _literal_value(arguments[0]) is not None
+
+
+def _load_position(node: Node) -> bool:
+    """Whether a literal is where a loader reads its specifier: the source of
+    an import, export or ``import x = require()``, or the only argument of a
+    direct ``require``/``import()``/``importScripts``/``createRequire`` call or
+    a runner's ``importActual``-style member call. A loader reached any other
+    way already makes the closure unknown (:func:`_literal_loads`)."""
+    parent = node.parent
+    if parent is None:
+        return False
+    if parent.type in ("import_statement", "export_statement", "import_require_clause"):
+        return True
+    if parent.type != "arguments" or parent.parent is None or parent.parent.type != "call_expression":
+        return False
+    function = parent.parent.child_by_field_name("function")
+    if function is None:
+        return False
+    if function.type == "import" or (function.type == "identifier" and _text(function) in _COMPUTED_LOADERS):
+        return True
+    return bool(_MEMBER_LOADERS.search(_text(function)))
+
+
+def _built_path(node: Node) -> bool:
+    """Whether ``node`` builds a string from a path-like piece: a ``+`` with a
+    path-like literal operand, or a template with substitutions whose text
+    opens like a path (``"./in" + "dex"``, `` `./in${x}` ``)."""
+    if node.type == "binary_expression":
+        operator = node.child_by_field_name("operator")
+        if operator is None or _text(operator) != "+":
+            return False
+        for side in ("left", "right"):
+            operand = node.child_by_field_name(side)
+            value = _literal_value(operand) if operand is not None else None
+            if value is not None and _PATH_LIKE.match(value):
+                return True
+        return False
+    if node.type == "template_string" and any(c.type == "template_substitution" for c in node.named_children):
+        return bool(_PATH_LIKE.match(_unescape(_text(node)[1:])))
+    return False
+
+
+def _alias_matches(spec: str, reader: str, ctx: _Context, runs) -> bool:
+    """Whether a runner or config alias would map ``spec``."""
+    if any(_apply(alias, spec) is not None for alias in ctx.aliases):
+        return True
+    from flag_cleanup import ts_mock_env
+
+    return any(
+        _runner_target(r, reader, spec, ctx.repo_dir, runs, ts_mock_env) is not _NO_MATCH
+        for r in runs.runners_for(reader)
+    )
+
+
+def _bare_names_redirected(runs) -> bool:
+    """Whether a bare name may resolve to a file of the checkout no resolver
+    here reads (``NODE_PATH``, ``modulePaths``, ``nodePaths``,
+    ``_moduleAliases`` ... anywhere in the checkout)."""
+    return cross_file_ts._redirect_signal(Path(runs.root).resolve()) is not None
+
+
+def _may_name_a_file(spec: str, reader: str, ctx: _Context, runs) -> bool:
+    """Whether a path-like specifier no resolver reads may still load a file.
+
+    A relative or absolute one loads nothing unless a file stands at that
+    path, under a code or JSON suffix, or as a directory index, read from the
+    reader's directory, the file system's root, or a root a runner reads
+    ``/`` under (``"/profile"`` in a link names no module). A ``@/`` or ``~/``
+    one may be an alias no config shows; a ``#`` one, a subpath import, when
+    a ``package.json`` declares ``imports``."""
+    if spec.startswith("#"):
+        if "imports" not in ctx.closures:
+            ctx.closures["imports"] = any('"imports"' in (_read(str(p)) or "") for p in _manifests(ctx.repo_dir))
+        return ctx.closures["imports"]
+    if not spec.startswith((".", "/")):
+        return True
+    path = spec.split("?", 1)[0].split("#", 1)[0]
+    if spec.startswith("."):
+        bases = [Path(reader).parent / path]
+    else:
+        roots = {Path("/"), runs.root, *(h for r in runs.runners for h in r.homes)}
+        roots |= {a.root or a.base for r in runs.runners for a in r.aliases}
+        bases = [root / path.lstrip("/") for root in roots]
+    suffixes = ("", *_CODE_SUFFIXES, ".json", ".node")
+    for base in bases:
+        if any(Path(str(base) + s).is_file() for s in suffixes):
+            return True
+        if base.is_dir() and (any((base / f"index{s}").is_file() for s in suffixes[1:]) or (base / "package.json").is_file()):
+            return True
+    return False
+
+
+def _manifests(repo_dir: str) -> list[Path]:
+    """Every ``package.json`` of the checkout outside ``node_modules``."""
+    root = Path(repo_dir)
+    return [p for p in root.rglob("package.json") if "node_modules" not in p.parts]
+
+
+def _literal_loads(file: ts_scope.File, ctx: _Context, runs) -> list[str] | None:
+    """Every checkout module a string of ``file`` names, as a load: each
+    string literal and substitution-free template whose value
+    :func:`_load_target` (every runner's aliases first) resolves, with the
+    other files that specifier may load (:func:`_alternatives`). A statement
+    that only imports or exports types is erased, so its source is not one.
+
+    ``None`` (cannot judge) for a load this cannot see through: ``require``,
+    ``importScripts`` or ``createRequire`` anywhere but called with one plain
+    literal (``module.require``, ``require.call``, an aliased ``require``),
+    ``import()`` of anything else, ``import.meta.glob``, or a string that may
+    name a file (path-like, or one an alias maps) and does not resolve."""
+    erased: set[int] = set()
+    found: list[str] = []
+    values: set[str] = set()
+    for node in cross_file_keys.walk(file.root):
+        kind = node.type
+        if kind in ("import_statement", "export_statement") and any(c.type == "type" for c in node.children):
+            source = node.child_by_field_name("source")
+            if source is not None:
+                erased.add(source.id)
+            continue
+        if kind == "identifier" and _text(node) in _COMPUTED_LOADERS:
+            parent = node.parent
+            if not (parent is not None and parent.type == "call_expression"
+                    and parent.child_by_field_name("function") == node and _plain_literal_call(parent)):
+                return None
+            continue
+        if kind == "property_identifier" and _text(node) in _COMPUTED_LOADERS:
+            return None
+        if kind == "call_expression":
+            function = node.child_by_field_name("function")
+            if function is not None and function.type == "import" and not _plain_literal_call(node):
+                return None
+            continue
+        if kind == "member_expression" and "".join(_text(node).split()).startswith("import.meta.glob"):
+            return None
+        if _built_path(node):
+            return None
+        if node.id in erased:
+            continue
+        value = _literal_value(node)
+        if value is None:
+            continue
+        if value in _COMPUTED_LOADERS:
+            return None  # `module["require"](...)`: a loader this cannot follow
+        if value in _NOT_A_SPECIFIER and not _load_position(node):
+            continue
+        if value in values or not value or "\n" in value:
+            continue
+        values.add(value)
+        target = _load_target(file.path, value, ctx.repo_dir, runs)
+        if target is None:
+            if _alias_matches(value, file.path, ctx, runs) or (
+                _PATH_LIKE.match(value) and _may_name_a_file(value, file.path, ctx, runs)
+            ):
+                return None
+            if not _PATH_LIKE.match(value) and _bare_names_redirected(runs):
+                return None  # `NODE_PATH=src`: a bare name may be a checkout file
+            continue
+        if target == "":
+            found.extend(_package_mocks(value, file.path, runs))
+            continue
+        found.append(target)
+        found.extend(_alternatives(target, value))
     return found
 
 
@@ -4815,6 +5149,8 @@ def _refusals(
         route.names | {n for names in found.keys.values() for n in names},
         None if treatment is None else ("true" if treatment else "false"),
         found.carriers,
+        found.reexported,
+        found.read_files,
     )
     out: dict[str, str] = {}
     if route.modules or found.stems or found.keys or found.hooks:

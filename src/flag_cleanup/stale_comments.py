@@ -1132,14 +1132,26 @@ def leading_comments(
         if entry:
             shared = not closed and i2 not in comment_rows
             own = not shared
+            entry_about = None
+            if shared:
+                entry_about = _entry_comment_about(old_lines, i1, i2, flag_key) if grammar in _TS_FAMILY else None
         else:
-            if not closed:
-                continue
             covered = _whole_statements(old_root, old, old_starts, i1, i2)
             if covered is None:
                 continue
             shared = False
             own = all(_own_statement(c, old, read, bound) for c in covered)
+            if not closed:
+                # Another statement follows with no break, so the comment may
+                # describe it too. It is the deleted statement's own only when
+                # it is about what that statement said and nothing of what
+                # follows (see :func:`_about_the_deleted`).
+                if not own or grammar not in _TS_FAMILY:
+                    continue
+                following_node = _statement_at(old_root, old, old_starts, i2)
+                if following_node is None:
+                    continue
+                shared = True
         candidate = by_last.get(i1 - 1)
         if candidate is None:
             continue
@@ -1150,12 +1162,26 @@ def leading_comments(
             continue
         texts, joined, _offsets = _group_texts(old, old_starts, old_ends, group, first, i1 - 1)
         raw = old[old_starts[first] : old_ends[i1 - 1]]
+        if (
+            not entry
+            and not closed
+            and not (
+                _about_the_deleted(joined, _declared_names(covered), following_node, old, flag_key)
+                and _one_plain_sentence(texts, _declared_names(covered))
+            )
+        ):
+            continue
+        if entry and shared and entry_about is not None and entry_about(joined, texts):
+            # Another entry follows with no comment of its own, so the comment
+            # may head both; but it speaks of this one alone.
+            shared = False
+            own = True
         # A doc comment documents the declaration below it, so it is kept
         # unless that declaration was the flag's own and is gone.
         if (
             (not own and any(t.encode("utf-8").startswith(_DOC_MARKERS) for t in texts))
             or names.search(raw)
-            or _DIRECTIVE.match(joined)
+            or _has_directive(texts)
             or first <= (1 if grammar in ("python", "ruby") else 0)
             or (grammar in ("python", "ruby") and not _plain_prose(texts))
         ):
@@ -1178,15 +1204,236 @@ def leading_comments(
                 and closed
                 and _stands_alone(old, old_starts, old_ends, first, grammar)
                 and not any(t.encode("utf-8").startswith(_DOC_MARKERS) for t in texts)
-                and not any(
-                    is_directive_line(t.encode("utf-8"), _content(t.encode("utf-8")).decode("utf-8", "replace"))
-                    for t in texts
-                )
+                and not _has_directive(texts)
                 and not old[group[-1].end_byte : old_ends[i1 - 1]].strip()
                 and not _documents_declaration(after_root, data, starts, ends, j1 - 1),
             )
         )
     return found
+
+
+#: The grammars of the TypeScript family, the only ones the content test below
+#: has been measured on.
+_TS_FAMILY = ("ts", "tsx", "js")
+
+#: Words of a key or an identifier that say nothing about what it is.
+_GENERIC_WORDS = frozenset({
+    "enabled", "disabled", "feature", "features", "flag", "flags", "gate", "gated", "toggle",
+    "default", "false", "true", "show", "shows", "web",
+})
+
+#: A word saying a comment speaks of several things, so it may head the entry
+#: or statement beside the deleted one as well.
+_SEVERAL = re.compile(
+    r"\b(?:both|these|those|together|several|each|every|all|two|three|pair|group|entries|flags|keys|"
+    r"toggles|gates|others?|siblings?|also|same|below|following|next|everything|block|section|"
+    r"experiments|features|changes)\b",
+    re.IGNORECASE,
+)
+
+#: A comment that heads a section or lists things: a colon before a list, a
+#: sequence (``then``) or an enumeration (a comma before ``and``).
+_HEADING = re.compile(r":\s|\bthen\b|,[^.]*\band\b", re.IGNORECASE)
+
+
+def _identifiers(nodes: Iterable[Node]) -> list[str]:
+    """The text of every identifier leaf under ``nodes``."""
+    found = []
+    for node in nodes:
+        for leaf in _descendants(node):
+            if not leaf.children and "identifier" in leaf.type:
+                found.append(leaf.text.decode("utf-8", "replace"))
+    return found
+
+
+def _statement_at(root: Node, data: bytes, starts: list[int], row: int) -> Node | None:
+    """The outermost statement that begins on line ``row`` (0-based)."""
+    if row >= len(starts):
+        return None
+    line_end = starts[row + 1] if row + 1 < len(starts) else len(data)
+    line = data[starts[row] : line_end]
+    begin = starts[row] + (len(line) - len(line.lstrip()))
+    node = root
+    while True:
+        inner = next((c for c in node.children if c.start_byte <= begin < c.end_byte), None)
+        if inner is None:
+            return None
+        if inner.start_byte == begin and _is_statement(inner):
+            return inner
+        node = inner
+
+
+def _entry_comment_about(old_lines: list[str], first: int, end: int, flag_key: str):
+    """A test of a comment group above the deleted entry on
+    ``old_lines[first:end]``, which another entry follows: whether it names that
+    entry and no other key of the table (see :func:`_about_the_deleted`). The
+    following entry is the next line and the lines indented under it (a
+    multi-line value) and its closing line. Returns ``None`` when no entry
+    follows; the predicate takes the comment's text and its lines."""
+    if end >= len(old_lines):
+        return None
+    indent = len(old_lines[end]) - len(old_lines[end].lstrip())
+    stop = end + 1
+    while stop < len(old_lines) and old_lines[stop].strip() and (
+        len(old_lines[stop]) - len(old_lines[stop].lstrip()) > indent
+        or old_lines[stop].lstrip().startswith(("}", "]", ")"))
+    ):
+        stop += 1
+    following = "\n".join(old_lines[end:stop])
+    here = len(old_lines[first]) - len(old_lines[first].lstrip())
+    others = {
+        m.group(1)
+        for line in old_lines
+        if len(line) - len(line.lstrip()) == here
+        and (m := re.match(r"\s*['\"]?([\w.\-]+)['\"]?\s*:", line))
+        and m.group(1) != flag_key
+    }
+    return lambda comment, texts: (
+        _names_the_deleted(comment, [], following, flag_key)
+        and _one_plain_sentence(texts, [], (flag_key, others))
+    )
+
+
+def _key_runs(flag_key: str) -> list[re.Pattern[str]]:
+    """Patterns spelling the key's words as a run, case and separators aside:
+    the whole key and each tail of it of two words or more
+    (``web-flag-evaluation-analytics``, ``flag-evaluation-analytics``,
+    ``evaluation-analytics``), and a one-word key spelled as it is."""
+    words = [w.lower() for w in re.split(r"[-_.\s]+|(?<=[a-z0-9])(?=[A-Z])", flag_key) if w]
+    runs = [words[i:] for i in range(len(words)) if len(words) - i >= 2] or [words]
+    patterns = []
+    for run in runs:
+        if not any(len(w) >= 5 and w not in _GENERIC_WORDS for w in run):
+            continue
+        patterns.append(re.compile(r"(?<![A-Za-z0-9])" + r"[\s_-]+".join(map(re.escape, run)) + r"(?![A-Za-z0-9])", re.IGNORECASE))
+    return patterns
+
+
+def _names_the_deleted(comment: str, deleted: list[str], following: str | list[str], flag_key: str) -> bool:
+    """See :func:`_about_the_deleted`. ``deleted`` is the deleted statements'
+    identifiers (none for an entry, which the key names)."""
+    if _SEVERAL.search(comment) or _HEADING.search(comment):
+        return False
+    after = following if isinstance(following, str) else " ".join(following)
+    spelled = set(re.findall(r"[A-Za-z_$][\w$]*", comment))
+    # Anything the next statement or entry is called, spelled or run together.
+    if {n for n in re.findall(r"[A-Za-z_$][\w$]*", after) if len(n) >= 4 and n.lower() not in _GENERIC_WORDS} & spelled:
+        return False
+    named = any(p.search(comment) for p in _key_runs(flag_key)) or any(
+        len(n) >= 5 and n in spelled for n in deleted
+    )
+    return named
+
+
+def _about_the_deleted(comment: str, declared: list[str], following: Node, data: bytes, flag_key: str) -> bool:
+    """Whether a comment directly above a deleted run, with another statement
+    directly below it, names what was deleted and nothing of what follows.
+
+    Position alone cannot say: the comment may head both statements. Wording
+    can, in one direction only, and only when it names the thing: the flag's
+    key (or its words as a run, ``flag evaluation analytics``) or a name the
+    deleted statements declare (a declarator's name or pattern, never an
+    identifier they merely read), spelled whole. A word they
+    merely share (``permanent`` and ``showPermanence``) is not enough, since a
+    sentence about the statement below reads the same. A comment that
+    speaks of several things, lists them or reads as a heading stays."""
+    return _names_the_deleted(comment, declared, _identifiers([following]), flag_key)
+
+
+def _declared_names(nodes: Iterable[Node]) -> list[str]:
+    """The names the deleted statements DECLARE: each declarator's name or
+    destructuring pattern. Not what they read (``client``, ``isPermanent``)."""
+    found = []
+    for node in nodes:
+        for inner in _descendants(node):
+            if inner.type != "variable_declarator":
+                continue
+            target = inner.child_by_field_name("name")
+            if target is None:
+                continue
+            for leaf in _descendants(target):
+                if not leaf.children and "identifier" in leaf.type:
+                    found.append(leaf.text.decode("utf-8", "replace"))
+    return found
+
+
+#: A line that reads as a tool's comment, never prose, by its first word.
+_TOOLISH = re.compile(
+    r"\s*(?:eslint|globals?\b|exported\b|v8\b|c8\b|istanbul|prettier|webpack|jshint|jslint|tslint|biome|"
+    r"ts-|noinspection|spdx|sonar|jscpd|vite|rollup|sourceMappingURL|sourceURL|@)",
+    re.IGNORECASE,
+)
+
+#: Characters and words that never occur in one plain sentence about a thing:
+#: a tool's arguments, an issue number, an assignment, a list or a second clause.
+_NOT_PLAIN = re.compile(
+    r"[@#=:;/&|,\\\u2014\u2013]| - |\b(?:and|or|plus|then|with|followed)\b", re.IGNORECASE
+)
+#: The same for a registry entry's comment, where ``and`` is allowed: the
+#: guard there is that the comment names no other key of the table.
+_NOT_PLAIN_ENTRY = re.compile(r"[@#=:;/&|\\]| - |\b(?:plus|then)\b", re.IGNORECASE)
+
+
+def _one_plain_sentence(
+    texts: list[str], declared: list[str], entry: tuple[str, set[str]] | None = None
+) -> bool:
+    """Whether the comment group is plain prose of the one shape that is deleted
+    when it merely sits above something the run deleted.
+
+    A whitelist, so a tool comment this module has never heard of stays: it
+    starts with an uppercase letter or with the name the statement declared
+    (tool comments start lowercase), holds none of ``@ # = : ; /``, ``&``,
+    `` - ``, a bare ``and``, ``plus`` or ``then`` (an issue reference such as
+    ``(#4643)`` is set aside first), has no line opening on a tool's name, and
+    is ONE sentence.
+
+    ``entry`` is ``(key, other keys of the table)`` for a registry entry, where
+    a group may run to several sentences, and say ``and``, when EVERY sentence
+    names the deleted key (its words as a run, or the key itself) and none
+    names another key of the table, as a run or whole."""
+    lines = []
+    for text in texts:
+        for line in text.split("\n"):
+            line = re.sub(r"\s*\*+/\s*$", "", re.sub(r"^\s*(?:/\*+|\*+(?!/)|/{2,})\s*", "", line)).strip()
+            if line:
+                lines.append(line)
+    if not lines or any(_TOOLISH.match(line) for line in lines):
+        return False
+    whole = re.sub(r"\s*\(?#\d+\)?", "", " ".join(lines)).strip()
+    if (_NOT_PLAIN if entry is None else _NOT_PLAIN_ENTRY).search(whole):
+        return False
+    if not (whole[:1].isupper() or any(whole.startswith(name) for name in declared)):
+        return False
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+", whole) if x]
+    if entry is not None:
+        key, others = entry
+        for other in others:
+            if other in whole or any(p.search(whole) for p in _key_runs(other)):
+                return False
+        if len(sentences) > 1:
+            # Several sentences are one thing only when each is about the key.
+            return all(key in x or any(p.search(x) for p in _key_runs(key)) for x in sentences)
+    return len(sentences) <= 1
+
+
+#: Tool comments the directive list above does not name, spelled lowercase as
+#: the tool reads them (prose starts with a capital): checked on every line.
+_TOOL_LINE = re.compile(
+    r"(?:globals?\b|exported\b|eslint-env\b|v8 ignore\b|c8 ignore\b|istanbul\b|prettier-ignore\b"
+    r"|webpack[A-Z]|jshint\b|jslint\b|sourceMappingURL=|sourceURL=)"
+)
+
+
+def _has_directive(texts: list[str]) -> bool:
+    """Whether ANY line of the comment group is a tool directive: one in the
+    middle of a block comment or a run of line comments counts as much as the
+    first."""
+    for text in texts:
+        for line in text.split("\n"):
+            content = re.sub(r"^\s*(?:/\*+|\*+/?|/{2,}|#+)\s*", "", line)
+            if is_directive_line(line.encode("utf-8"), content) or _TOOL_LINE.match(content):
+                return True
+    return False
 
 
 def _stands_alone(data: bytes, starts: list[int], ends: list[int], first: int, grammar: str) -> bool:

@@ -908,7 +908,17 @@ class _Resolver:
         that then asserts on the call or the props could see the argument go."""
         from flag_cleanup import ts_mock_config as config
 
-        if self.repo_dir is not None and config.everything_mocked(self.repo_dir) and not self._chain_kept(callee):
+        # A callee declared in the caller's own file and reached by no import
+        # has no module to mock or remap: automock and a mapper act on what a
+        # file imports, and nothing imports the file that runs. Only a spy on
+        # its name (below) can still see it.
+        imported = bool(callee.modules)
+        if (
+            imported
+            and self.repo_dir is not None
+            and config.everything_mocked(self.repo_dir)
+            and not self._chain_kept(callee)
+        ):
             # Automock, or a mapper to a mock: every module is a recording stand-in.
             return True, True
         mocked = False
@@ -923,14 +933,14 @@ class _Resolver:
                 verb = _called_name(function)
                 arguments = call.child_by_field_name("arguments")
                 passed = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
-                if config.automock_call(function):
+                if imported and config.automock_call(function):
                     return True, True
                 node_verb = config.node_mocker(function)
                 if node_verb == "module" and passed:
                     # node:test and bun:test: not a call the stand-in proof follows,
                     # so a module it can name, or any module when it is computed.
                     computed, target = self._resolve_mocked(path, passed[0])
-                    if computed or target in callee.modules:
+                    if imported and (computed or target in callee.modules):
                         return mocked, True
                 elif node_verb is not None and len(passed) > 1:
                     # A name that is not a literal could be any member.

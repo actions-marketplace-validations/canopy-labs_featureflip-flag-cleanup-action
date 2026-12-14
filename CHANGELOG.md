@@ -8,6 +8,257 @@ has no section here is refused before anything is built. Changes that have not
 been released yet are kept as separate notes and gathered into the version's
 section when it is released.
 
+## 2.27.0
+
+### Changed
+
+- Python: the analysis that inlines a flag read bound to a local, and the one
+  that recognises an adapter import, parse each file once instead of twice
+  (the second parse only re-proved that the interpreter could read the file).
+  Output is unchanged; a run over a large Python file does about a quarter less
+  analysis work.
+- Java and Kotlin: a top-level test class with exactly one test, whose `@BeforeEach`
+  stubs the value the flag no longer has, no longer refuses the flag. The test
+  is deleted with the stub, whether or not it reaches the read (and the file, when nothing else is in
+  it); the pull request lists it. A class with several tests, a superclass, a
+  nested class, a Spring test context, or a test or helper that stubs any mock
+  or resets one itself still refuses. A re-stub hidden in another file's
+  helper is not seen.
+- TypeScript and JavaScript: a flag read in the middle of an `&&` or `||` chain
+  (`project && showCards && <Cards />` served `true`, `a || showCards || b`
+  served `false`) no longer leaves its literal behind. The chain becomes
+  `project && <Cards />` and `a || b`, with every operand evaluated once and in
+  the same order. A literal at the end of a chain stays.
+- The engine builds its rule graph several times faster on every run, so a
+  removal that rewrites many files spends less time before its first edit.
+- Python: a read stored in a private attribute (`self._is_enabled = is_feature_enabled(user, "k")`)
+  is folded when nothing outside its class can see it. The attribute must be assigned once, in
+  `__init__` or a method `__init__` calls, in a plain class, and its name must appear nowhere else
+  in the checkout. Its reads become the literal and the assignment is deleted. Any other shape,
+  such as a read in another file, a second store or a computed `getattr`, still refuses the flag.
+- Python: a fold that leaves a bare `return`, `raise`, `continue` or `break` followed by code reading a local only the
+  removed code bound (the run deletes that local's assignment, not the unreachable code that
+  reads it) now refuses the flag. A linter would report the leftover as an undefined name.
+  Earlier releases wrote that code: check Python removal pull requests already merged for an
+  undefined name after a `return`, `raise`, `continue` or `break`.
+
+### Fixed
+
+- TypeScript and JavaScript: an exported flag table (a registry such as
+  `export const FLAGS = { 'my-flag': { default: false } }`) no longer keeps the
+  removed flag's entry, and every test override of it, because some other file
+  in the repository imports a package that cannot be resolved. In a checkout
+  without installed dependencies that was every import under a `tsconfig.json`
+  that extends a package (`"extends": "astro/tsconfigs/strict"`), so one Astro
+  config kept the entries of an unrelated app's registry. Such an import is now
+  read as an import of any module that carries the table: one that binds no
+  name the table is exported under (`import { defineConfig } from
+  'astro/config'`), calls a default import (`preact()`) or renders it as a
+  component (`<Default />`), reads none of it.
+  It still keeps the entry when it binds the table and reads it by a computed
+  key, hands the module on whole, or re-exports all of it or the table's name.
+- TypeScript and JavaScript: the pull request's note on a kept flag-keyed table
+  entry names the file that kept it from the repository root, not by the
+  runner's absolute path.
+- TypeScript and JavaScript: a regular expression that spells the name of an
+  exported flag table, or of a module that may carry it
+  (`/node_modules\/(react|react-dom)/`), no longer keeps the table's entry.
+- TypeScript and JavaScript: in a file or component script block that fails
+  to parse (JSX in a block read without it), a string, regular expression or
+  comment no longer hides a computed read of an exported flag table: the
+  parse may have read code as text, so the table's entry is kept.
+- TypeScript and JavaScript: an exported flag table keeps its entry when a
+  member of a module that carries it is called through that module
+  (`flags.pick(key)`, which hands the function the whole module as `this`,
+  table included; a call of a name no such module has, or may inherit, still
+  reads none of it), or when that module holds `this`, `module` or `exports`
+  other than to store an export (compiled to CommonJS, each is the module
+  itself, and so is a store of its `__proto__`). A dynamic `import()` of the
+  module keeps it when such a module may export `then`, which resolving the
+  load calls with the module. An MDX document's `import` and `export` lines
+  are now read like any importer, and when where they end is in doubt, a
+  string or comment after them no longer hides a read of the table.
+- TypeScript and JavaScript: a test file's override bound to a name
+  (`const on = { 'my-flag': true }`) and only handed on whole, as a call
+  argument (`renderCard(props, on)`), a JSX attribute or an array element, or
+  named in a type (`typeof on`), now loses the removed flag's entry like the
+  same literal written in place. It used to keep the entry, and with it every
+  other override and the registry entry of the flag. A spread, copy or nested
+  use of the name, or a builtin that reads it whole (`Object.keys(on)`),
+  still keeps it.
+- TypeScript and JavaScript: an exported flag table keeps its entry when a
+  module that carries it may export `then` and is loaded with `await`
+  (`await require('./flags')`): awaiting the module calls its `then` with the
+  module, table included.
+- Kotlin: a MockK stub that answers every key with the value the flag no
+  longer has (`every { behavior.isFeatureEnabled(any()) } returns true`) no
+  longer blocks the flag's removal when nothing the test runs can ask that
+  mock about this flag: the mock is a local `mockk<T>()` handed only to the
+  constructor of the checkout's one class of that name, which keeps it
+  private and only reads other flags through it, each named by a string
+  literal or by an enum entry holding a different key. The stub stays as
+  written. A mock handed on any other way, a spy, a key passed in, a
+  property others can read, a secondary constructor or a `callOriginal`
+  stub still refuses as before.
+  The class must also be built by a plain call of its visible primary
+  constructor (neither it nor the constructor `private`, `internal` or
+  `protected`, as many arguments as parameters, no `invoke` declared on its
+  companion in any file), no value of the class's name may shadow it, and the
+  stub's mock must be a local declared before the stub in a block that holds it.
+- TypeScript and JavaScript: a test that mocks a barrel module
+  (`vi.mock('@/lib/flags', () => ({ … }))`) no longer blocks a flag whose
+  read imports the flag hook or client from its own file rather than through
+  that barrel. The test runner replaces a mocked module by its resolved path,
+  so the barrel's mock never reaches that read. This holds only for a mock
+  built from nothing: an automock, or a factory that takes no parameter and
+  loads no module. A factory given the original module (`importOriginal`,
+  `vi.importActual`, a spread of either), a `{ spy: true }` mock, a
+  `__mocks__` file beside the barrel, a read that imports through the barrel,
+  any module the read runs that names the barrel in a string (or loads a
+  module in a way that cannot be read), and a Jest
+  `moduleNameMapper` or bundler alias that sends either name elsewhere still
+  block it.
+- TypeScript and JavaScript tests: a helper's emptied override argument is now
+  removed where it is not the helper's last parameter
+  (`renderConfig({}, "env-2")` becomes `renderConfig("env-2")`, `renderConfig({})`
+  becomes `renderConfig()`), where the argument is a name bound only to `{}`
+  (`const ON = {}`; the name goes as a stranded local), and where the helper only
+  forwards the parameter as the last argument of a call to another function in the
+  same file whose parameter defaults to `{}`. Every call must pass `{}` there, and
+  a shared name or a read inside a function the helper builds goes only when the
+  receiver is the SDK test provider or a component that does nothing with it but
+  pass it on. Anything else is reported as before.
+- The parameter stays when its name is spelled anywhere else in the helper's
+  signature (a later parameter's default or type, the return annotation such as
+  `asserts flags`, a type parameter's constraint), when its type names one of the
+  helper's type parameters, and when a forwarded callee reads `arguments` or
+  calls `eval`.
+- A helper with a JSDoc block above it that types it (`@type`, `@template`,
+  `@typedef`, `@callback`, `@satisfies`, `@overload`) or names the parameter keeps
+  the parameter, last or not: in a JavaScript file the block is the signature's
+  type, and a stale `@param` would be left behind.
+- TypeScript and JavaScript: a comment directly above a statement the removal
+  deleted (a local that held the flag's value, inlined into its one use) goes
+  with it even when another statement follows with no blank line, if it names
+  what the statement declared: a name it declares (never one it only reads),
+  spelled whole, or the
+  flag key's words as a run (`flag evaluation analytics`). It must spell nothing
+  the next statement is called and speak of one thing: a word they merely share,
+  a list (`:` before a list, `then`, a comma before `and`), `both`/`these`/
+  `flags` or a heading keep it. Only one plain sentence goes this way: it starts
+  with a capital letter or the declared name and holds none of `@ # = : ; /`,
+  a comma, a dash, a bare `and`, `or`, `plus`, `then`, `with` or `followed`. A comment with a tool directive on any
+  of its lines (`global`, `exported`, `eslint-env`, `v8 ignore`, `istanbul`,
+  `prettier-ignore`, webpack magic comments, …) is always kept.
+- A comment above a flag's deleted registry entry, where another entry follows
+  with no comment of its own, goes with the entry on the same evidence. A
+  heading over several entries stays. Such a comment may run to several
+  sentences, and say `and`, when every sentence names the entry's key words and
+  none names another key of the table; a parenthesised issue number is ignored.
+- A call of a test helper declared in the same file (`createWrapper({})`, its
+  parameter defaulting to `{}`) loses the argument the removal emptied, even
+  when the repository has a test-runner configuration that mocks or remaps
+  modules. Such a configuration acts on what a file imports, and nothing
+  imports the test file that declares the helper. A spy on the helper's name
+  still keeps the argument.
+- The pull request's note about code that still handles a refusal the removal
+  deleted no longer lists a markup attribute that is only styling or a path
+  (`className="flex min-h-[50vh] items-center justify-center"` in a deleted
+  loading wrapper), which is no message a consumer could handle. Text
+  attributes such as `data-tip` or `message` are still listed.
+- TypeScript and JavaScript: a test of the removed branch is proven by its
+  kept-branch twin when the two differ only in the argument a helper takes
+  for the flag (`renderWithFlag(false)` against `renderWithFlag(true)`), and
+  when the twin asserts the element through `expect(screen.getBy…(…))` with
+  any matcher (`toHaveAttribute`, `not.toBeDisabled`): the query alone
+  asserts the element is there. Such a test is deleted when its title says
+  it is about the flag being off, now including a title written as one
+  identifier (`nav_entry_hidden_when_flag_off`), which used to be named in
+  the pull request and kept, failing.
+- TypeScript and JavaScript: a test that renders the removed branch and then
+  the kept one with nothing unmounted between (a second `render`, or a
+  `rerender` passing the kept value) is no longer taken for a test of the
+  kept branch. When its removed-branch half asserts what only that branch
+  does, the flag is refused naming the test, instead of the test being left
+  to fail.
+- TypeScript and JavaScript: a test whose title says this flag is off, that
+  runs the removed branch and asserts anything (a spy read included), is
+  deleted even when no kept-branch test beside it pairs with it. It used to
+  be refused over, or named in the pull request and left to fail. What the
+  title says is off must be this flag's key or all of its words (not part
+  of a longer key, such as `web-sidebar-nav` for `web-sidebar`), or a run
+  of its words including one no other flag's key has in any inflection,
+  followed by "flag", "toggle" or "gate". A bare "the flag", "its
+  gate" or "the feature" never counts, since it may be another flag or none,
+  and neither does a word another key has too: such a test is named in the
+  pull request as one that may describe the removed branch, to delete by
+  hand if so. A test whose every assertion holds on the kept branch too
+  stays. A module mock returning a literal no longer stops this.
+- TypeScript and JavaScript: in a test that runs both branches with an
+  `unmount()` or `cleanup()` between them, the part that ran the removed
+  branch is cut even when nothing proves it fails, and the cut part may
+  render through a same-file helper that only declares and returns. Such a
+  test used to be refused over. Locals only the cut part read go with it,
+  and the cut is not made when one of them might do something on its own.
+- TypeScript and JavaScript: a test that renders the removed branch, asserts
+  there, then switches the flag to the kept value through a setter
+  (`act(() => setFlags(FLAGS_ON))`) is deleted, and listed as switching the
+  flag mid-test.
+- TypeScript and JavaScript: "while the flag is dark" counts as the flag
+  being off in a test that pins the flag to `false` itself.
+- TypeScript and JavaScript: a same-file test helper, top-level or in a
+  `describe`, that only deleted or cut tests called is deleted with them
+  instead of being left unused; one exported, in an `each` table or named in
+  a string stays.
+- TypeScript and JavaScript: a test whose closing `});` carries a comment is
+  deleted with the comment instead of silently staying; one sharing its line
+  with code refuses the flag.
+- TypeScript and JavaScript: deleting two or three tests that sit side by
+  side at the end of a `describe` no longer cuts into its closing brace.
+- TypeScript and JavaScript: a title naming a longer key that extends this
+  one ("when web-sidebar-nav is disabled" while removing `web-sidebar`) no
+  longer gets that test deleted, and neither does "the report flag is off"
+  while another key has "reports".
+- TypeScript and JavaScript: a render helper declared inside a `describe`,
+  `it` or hook callback (`const renderPage = () => render(<Page />)`) is
+  removed when the removal deleted its last caller, instead of failing the
+  repository's `no-unused-vars` lint. A callback has no name to match its
+  scope by, so the helper is matched by its own name: only when the file
+  declares it exactly once before and once after the removal. A helper that is
+  still called, one declared twice, and one that was already unused before the
+  removal stay. A declaration whose value is an arrow function or a function
+  expression is deleted whatever its body calls, since creating a function
+  runs none of it.
+- TypeScript and JavaScript: in a file with JSX that is not proven to use the
+  automatic runtime, a Testing Library import (`cleanup`, `render`, `screen`,
+  `fireEvent`, …) that a deleted or trimmed test stranded is removed from a
+  named import that keeps other names. Testing Library exports never build
+  elements, so the classic-runtime guard no longer holds them back; any other
+  package's specifiers, and a name a `@jsx` pragma or compiler option gives as
+  the factory, are still kept.
+- TypeScript and JavaScript: a local the file's classic-runtime JSX compiles
+  every element to a call of (`const h = …` with `jsxFactory: "h"` or a
+  `@jsx h` pragma, `jsxFragmentFactory` likewise) is no longer removed as
+  unused when the removal deleted the last `h(…)` call it spelled; the elements
+  still call it. And a function-valued local stays in a file that spells `eval`
+  or the `Function` constructor, which can call it by a string.
+- TypeScript and JavaScript: a `.tsx` (or `.js`) file that reads a flag
+  through a key constant declared in a `.ts` file is now rewritten even when
+  a comment in it spells the flag's key (`/** Keeps the page in step with
+  'my-flag'. */`). The comment used to keep the file out of the pass that can
+  fold that read, so the read stayed while the flag's other reads, test
+  overrides and tests were removed.
+- TypeScript and JavaScript: such a file holding a longer value that
+  contains the key (`'my-flag-v2'`), or reading a property named like a
+  wrapper of the flag (`props.useMyFlag()`), is now rewritten too. Both used
+  to count as the file's own pass taking it.
+- TypeScript and JavaScript: when such a file holds the key, names another
+  file type's key constant or calls another file type's wrapper, in code, the
+  flag is now refused, naming the file and which of these keeps it, instead
+  of being removed everywhere but that read.
+- The dry-run diff shows a file that more than one language's pass changed
+  once, from the original file to the result, instead of once per pass.
+
 ## 2.26.0
 
 ### Added

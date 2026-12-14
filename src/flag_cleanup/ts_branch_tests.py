@@ -15,8 +15,9 @@ call :func:`~flag_cleanup.ts_param_pins.pinned_calls` proves pins it), or no
 value at all while the registry's default IS that value (see
 :func:`~flag_cleanup.ts_tests.registry_defaults`). The value is read off the
 test and the same-file helpers it calls, and nothing else: a file that sets
-the flag anywhere this cannot attribute to a test, mocks a module with a
-boolean or keeps module state is not decided at all, and neither is a part
+the flag anywhere this cannot attribute to a test or keeps module state is
+not decided at all (one mocking a module with a literal only partly, see
+below), and neither is a part
 that sets another flag, names the key anywhere but an override, or gets an
 override from a parameter's default.
 
@@ -26,13 +27,17 @@ removal lands when a kept-branch part in the same group (its innermost
 assertion: statement for statement, from the start of the test (its shared
 setup included), the two read the same once each statement is normalised —
 whitespace dropped, and the flag's own override taken out (with the argument
-it leaves empty, where the helper's parameter defaults to ``{}``). Every
+it leaves empty, where the helper's parameter defaults to ``{}``), as is the
+argument through which a helper call pins the flag (``renderWithFlag(false)``),
+which the run takes out with the parameter that fed the override. Every
 local binding, render argument, wrapper prop, interaction and wait in
 between must match. The first statement where they differ must be the same
 Testing Library query asserted the opposite way (present where the other
 says absent), both synchronous or both waited for. After the removal the two
 run the same code and reach the same point, so one assertion must fail, and
-it is not the one whose branch survived. ``toBeVisible`` is not presence.
+it is not the one whose branch survived. ``toBeVisible`` is not presence;
+``expect(screen.getBy…(…))`` is, whatever its matcher, because the query
+throws unless the element is there.
 
 **Evidence: an opposed query.** Short of a pair, a removed-branch part that
 asserts a query the opposite way from every kept-branch part of its group
@@ -42,16 +47,43 @@ props, interactions or timing around it may explain the difference instead.
 Then:
 
 * **proof, title about the flag being off** ("… when the gate is off", any
-  words): the test is deleted. The title corroborates the pair; it is never
-  the reason on its own here.
-* **proof, test runs both branches in sequence, split clean**: only its
-  removed-branch parts are cut (see :func:`_clean_split` for "clean").
-* **evidence with an off-state title, or proof without one, or a test that
-  runs both branches and cannot be split cleanly**: the flag is refused,
-  naming the test. Guessing would leave a failing test or delete a passing
-  one.
-* **evidence without an off-state title, or neither**: nothing here judges
-  it; :mod:`flag_cleanup.ts_tests` decides it exactly as before.
+  words, or one identifier whose words say so, ``navHiddenWhenFlagOff``):
+  the test is deleted.
+* **no proof, title about THIS flag being off, and an assertion**: deleted
+  too. What the title says is off must be this flag and nothing else: the
+  key, all its words, or a run of them holding a word no other key has
+  (:func:`_names_this_flag_off`); a bare "the flag" or "its gate" is named
+  instead, for a person to judge. A test whose every assertion
+  the kept-branch tests make the same way passes once the removal lands and
+  is left; an identifier title deletes only beside evidence. See
+  :func:`_removed_only`.
+* **test runs both branches in sequence, split clean**: its removed-branch
+  parts are cut, proven or not (see :func:`_clean_split` for "clean"), with
+  the locals only they read (:func:`_stranded_locals`).
+* **test renders the removed branch, asserts, then hands a setter the kept
+  value**: deleted as switching the flag mid-test (:func:`_switches`).
+* **evidence with an off-state title not tied to this flag, proof without
+  an off-state title, or a both-branch test that cannot be split cleanly
+  and whose removed part asserts against the kept branch**: the flag is
+  refused, naming the test.
+* **anything else**: nothing here judges it; :mod:`flag_cleanup.ts_tests`
+  decides it exactly as before.
+
+A same-file helper only deleted or cut tests called goes with them
+(:func:`_drop_stranded_helpers`).
+
+A file whose module mock returns a literal is judged only by its titles and
+explicit pins: a test about this flag being off is deleted, and a
+both-branch part pinning the removed value itself is cut, unless a mock
+names the flag.
+
+**Both branches in one tree.** A ``rerender`` is a render too. One that
+gives the flag no value keeps the branch the tree already ran; one passing
+the other branch's value, like a second ``render`` with nothing unmounted
+between, leaves both branches' trees in play at once, so no half can be cut
+without changing what the other sees. Such a test is refused, naming it,
+when its removed-branch half asserts a query the opposite way from the kept
+branch (in the test itself or its group); otherwise nothing here judges it.
 """
 
 from __future__ import annotations
@@ -62,14 +94,16 @@ from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from flag_cleanup import ts_tests
-from flag_cleanup.ts_param_pins import pinned_calls
+from flag_cleanup import ts_option_params, ts_tests
+from flag_cleanup.ts_param_pins import _calls as _pin_calls
+from flag_cleanup.ts_param_pins import find_parameter_pins, pinned_calls
 from flag_cleanup.ts_syntax import _parse, _walk
 from flag_cleanup.ts_tests import (
     _AMBIGUOUS,
     _CALLBACKS,
     _FLAG_WORDS,
     _GLOBALS,
+    _MOCKS,
     _QUERY,
     FlagDefault,
     PinnedTest,
@@ -157,7 +191,19 @@ class ReportedTest:
     ordinal: int
 
 
-Decision = PinnedTest | TrimmedTest | UndecidedTest | StrippedTest | ReportedTest
+@dataclass(frozen=True)
+class SwitchedTest:
+    """A test deleted because it switches the flag mid-test: it renders the
+    removed branch, asserts something there, then hands a setter the kept
+    value (:func:`_switches`). Once the removal lands there is no switch to
+    test, and what it asserted before the switch fails."""
+
+    callee: str
+    title: str
+    ordinal: int
+
+
+Decision = PinnedTest | TrimmedTest | UndecidedTest | StrippedTest | ReportedTest | SwitchedTest
 
 #: Why a test was left undecided, worded for the pull request's reader.
 UNCORROBORATED = (
@@ -178,12 +224,24 @@ UNSPLITTABLE = (
     "it runs both branches, asserts what only the deleted one does, and the "
     "part that runs the deleted branch cannot be cut out on its own"
 )
+NOT_DELETED = (
+    "it shares a line with other code, so it cannot be deleted on its own; move that code to a line of its own"
+)
 
 #: The suffix a trimmed test's title carries in the deleted-tests report.
 TRIMMED = " (only the part that ran the removed branch was cut)"
 
 #: The suffix of a test deleted for coming out identical to a sibling.
 DUPLICATE = " (identical to {sibling!r} once the flag's value was taken out)"
+
+#: The suffix of a test deleted for switching the flag mid-test (:class:`SwitchedTest`).
+SWITCHED_SUFFIX = " (it switches the flag mid-test, a change that no longer exists)"
+
+#: :func:`_contrast`'s decision for a :class:`SwitchedTest`.
+SWITCHED = object()
+
+#: :func:`_removed_only`'s answer when it decides nothing.
+_UNDECIDED = object()
 
 _REMOVED, _KEPT, _UNKNOWN = "removed", "kept", "unknown"
 
@@ -244,6 +302,8 @@ def decide(
         identity = identities[node.id]
         if decision is None:
             decisions.append(identity)
+        elif decision is SWITCHED:
+            decisions.append(SwitchedTest(identity.callee, identity.title, identity.ordinal))
         elif decision is UNPROVEN:
             decisions.append(ReportedTest(identity.callee, identity.title, identity.ordinal))
         elif isinstance(decision, str):
@@ -322,7 +382,9 @@ def apply(
     anything is deleted from it: deleting a test renumbers the later tests
     of its title.
     """
+    original = source
     whole = [d for d in decisions if isinstance(d, PinnedTest)]
+    switched = {PinnedTest(d.callee, d.title, d.ordinal) for d in decisions if isinstance(d, SwitchedTest)}
     reasons = [f"{d.title!r}: {d.reason}" for d in decisions if isinstance(d, UndecidedTest)]
     trims = [d for d in decisions if isinstance(d, TrimmedTest)]
     trimmed: list[str] = []
@@ -333,12 +395,119 @@ def apply(
     if identical is not None:
         identical.extend(pairs)
     twins = {PinnedTest(d.callee, d.title, d.ordinal): sibling for d, sibling in deletions}
+    stuck: list[PinnedTest] = []
     source, deleted = ts_tests.delete_test_identities(
-        source, language, [*whole, *twins], comments=frozenset(twins)
+        source, language, [*whole, *switched, *twins], comments=frozenset(twins), stuck=stuck
     )
-    titles = [d.title for d in deleted if d not in twins] + trimmed
+    if deleted or trimmed:
+        source = _drop_stranded_helpers(original, source, language)
+    # A chosen test sharing a line with other code (`}); cleanup();`) cannot
+    # be cut out of it, and left silently it would fail. One not found at all
+    # was deleted already, by the rules or another pass.
+    reasons += [f"{d.title!r}: {NOT_DELETED}" for d in stuck if d not in twins]
+    titles = [d.title for d in deleted if d not in twins and d not in switched] + trimmed
+    titles += [d.title + SWITCHED_SUFFIX for d in deleted if d in switched]
     titles += [d.title + DUPLICATE.format(sibling=twins[d]) for d in deleted if d in twins]
     return source, titles, reasons
+
+
+def _drop_stranded_helpers(before: str, after: str, language: str) -> str:
+    """``after`` without the file's helpers (a function declaration, or a
+    ``const`` holding a function, at the top level or directly in a
+    ``describe`` body) that something in ``before`` called and nothing in
+    ``after`` names: only a deleted or cut test did, and left in, each fails
+    lint as unused. Declaring a function does nothing, so deleting one is
+    safe. One named any other way stays: exported, in an ``each`` table, by a
+    namespace or an overload of the same name, or in a string (``eval``,
+    ``new Function``), which no identifier shows."""
+    original = before.encode("utf-8")
+    old_root = _parse(before, language)
+    while True:
+        data = after.encode("utf-8")
+        root = _parse(after, language)
+        spans = []
+        for statement in _helper_statements(root, data):
+            name = _helper_name(statement, data)
+            if (
+                name is not None
+                and _mentions(old_root, original, name)
+                and not _mentions(root, data, name)
+                and not _in_a_string(root, data, name)
+            ):
+                span = ts_tests._own_lines(statement, data)
+                if span is not None:
+                    spans.append(span)
+        if not spans:
+            return after
+        for start, end in sorted(spans, reverse=True):
+            data = data[:start] + data[end:]
+        after = data.decode("utf-8")
+
+
+def _helper_statements(root: Node, data: bytes) -> list[Node]:
+    """The statements that may declare a helper: the file's own, and those
+    directly in the body of each of its groups."""
+    found = list(root.named_children)
+    for node in _walk(root):
+        if node.type == "call_expression" and _is_group(node, data):
+            found.extend(_body_statements(node) or [])
+    return found
+
+
+def _helper_name(statement: Node, data: bytes) -> str | None:
+    """The name of the function ``statement`` declares."""
+    if statement.type == "function_declaration":
+        name = statement.child_by_field_name("name")
+        return _text(name, data) if name is not None else None
+    if statement.type == "lexical_declaration":
+        declarators = _declarators(statement)
+        if len(declarators) == 1:
+            name = declarators[0].child_by_field_name("name")
+            value = declarators[0].child_by_field_name("value")
+            if (
+                name is not None and name.type == "identifier"
+                and value is not None and value.type in ("arrow_function", "function_expression", "function")
+            ):
+                return _text(name, data)
+    return None
+
+
+def _declaring(root: Node, data: bytes, name: str) -> list[tuple[int, int]]:
+    """The spans of the helpers declaring ``name``."""
+    return [
+        (statement.start_byte, statement.end_byte)
+        for statement in _helper_statements(root, data)
+        if _helper_name(statement, data) == name
+    ]
+
+
+def _outside(node: Node, spans: list[tuple[int, int]]) -> bool:
+    return not any(start <= node.start_byte and node.end_byte <= end for start, end in spans)
+
+
+def _mentions(root: Node, data: bytes, name: str) -> bool:
+    """Whether ``root`` names ``name`` anywhere outside the helpers declaring
+    it."""
+    spans = _declaring(root, data, name)
+    return any(
+        node.type in ("identifier", "shorthand_property_identifier", "type_identifier")
+        and _text(node, data) == name
+        and _outside(node, spans)
+        for node in _walk(root)
+    )
+
+
+def _in_a_string(root: Node, data: bytes, name: str) -> bool:
+    """Whether a string or template outside the helpers declaring ``name``
+    spells it as a word."""
+    spans = _declaring(root, data, name)
+    word = re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")
+    return any(
+        node.type in ("string", "template_string")
+        and word.search(_text(node, data))
+        and _outside(node, spans)
+        for node in _walk(root)
+    )
 
 
 def chosen_titles(decisions: list[Decision]) -> list[str]:
@@ -390,7 +559,7 @@ def _twins(
         return (d.callee, d.title, d.ordinal)
 
     removed = {key(d) for d in stripped if d.removed}
-    whole = {key(d) for d in decisions if isinstance(d, PinnedTest)}
+    whole = {key(d) for d in decisions if isinstance(d, (PinnedTest, SwitchedTest))}
     gone = [n for n, _c, _t in titled if key(identity[n.id]) in whole]
     leaves = [
         (node, callee, title) for node, callee, title in titled
@@ -538,9 +707,19 @@ def _contrast(root, data, language, flag_key, untreated, default, titled):
     """``(test node, decision)`` for each test this module decides: ``None``
     deletes it, a string refuses with that reason, a tuple trims it."""
     file = _File(root, data)
-    if file.module_state or not _factories_clean(root, file):
+    if file.module_state:
         return []
     source = data.decode("utf-8")
+    # A mock factory returning a literal may be what a read sees, so nothing
+    # here is proven or cut in such a file. A test whose title says it tests
+    # the removed branch, and that runs it, is still deleted
+    # (:func:`_removed_only`), unless a factory names the flag.
+    clean = _factories_clean(root, file)
+    if not clean and any(
+        flag_key in _text(n, data) for n in _walk(root)
+        if n.type == "call_expression" and _text(n.child_by_field_name("function") or n, data) in _MOCKS
+    ):
+        return []
     calls = pinned_calls(source, language, flag_key)
     treated = "true" if untreated == "false" else "false"
     leaves = [
@@ -568,22 +747,65 @@ def _contrast(root, data, language, flag_key, untreated, default, titled):
         if helpers is None or any(sets_flag(scope) for scope in (hook, *helpers)):
             setters.append(hook)
     renders = _testing_library_renders(root, data)
-    context = _Context(file, data, flag_key, calls, default, untreated, treated, renders, held)
+    context = _Context(
+        file, data, flag_key, calls, default, untreated, treated, renders, held,
+        _pin_spans(root, data, flag_key, source, language),
+    )
 
     parts_of: dict[int, list[_Part]] = {}
     preamble_of: dict[int, list[Node]] = {}
+    unsplit_of: dict[int, list[_Part]] = {}
+    switched: set[int] = set()
     for node, _title in leaves:
         statements = _body_statements(node)
         if statements is None or any(_hooked(h, node, data) for h in setters):
+            continue
+        if clean and _switches(statements, root, context):
+            switched.add(node.id)
             continue
         preamble, parts = _split(statements, context)
         if any(_gives_value(s, context) for s in preamble):
             continue
         preamble_of[node.id] = preamble
-        parts_of[node.id] = [_Part(part, _value(part, context)) for part in parts]
+        parts_of[node.id] = []
+        segments_of: list[_Part] = []
+        for part in parts:
+            segments = _segments(part, context)
+            if segments is None:
+                parts_of[node.id].append(_Part(part, _value(part, context)))
+                continue
+            # Rendered more than once with nothing unmounted between: one
+            # branch when every later render is a `rerender` of the same one.
+            values = {segment.value for segment in segments}
+            same = len(values) == 1 and all(_rerender(segment.statements[0], context) for segment in segments[1:])
+            parts_of[node.id].append(_Part(part, values.pop() if same else _UNKNOWN))
+            segments_of.extend(segments)
+        if {_REMOVED, _KEPT} <= {segment.value for segment in segments_of}:
+            unsplit_of[node.id] = segments_of
 
     found = []
     for node, title in leaves:
+        if node.id in switched:
+            found.append((node, SWITCHED))
+            continue
+        segments = unsplit_of.get(node.id)
+        if segments is not None:
+            if not clean:
+                continue
+            # Both branches rendered with nothing unmounted between them: the
+            # first tree is still in the document while the second renders,
+            # so neither can be cut without changing what the other sees.
+            group = _group(node, root, data)
+            peers = [(n, preamble_of[n.id], parts_of[n.id]) for n, _t in leaves
+                     if n.id in parts_of and _group(n, root, data).id == group.id]
+            senses = (_kept_senses(peers, data), _kept_senses([(node, [], segments)], data))
+            if any(
+                _opposes(segment, kept, data)
+                for segment in segments if segment.value == _REMOVED
+                for kept in senses
+            ):
+                found.append((node, UNSPLITTABLE))
+            continue
         parts = parts_of.get(node.id)
         if not parts or not any(p.value == _REMOVED for p in parts):
             continue
@@ -596,29 +818,203 @@ def _contrast(root, data, language, flag_key, untreated, default, titled):
         evident = proven or [p for p in removed if _opposes(p, kept, data)]
         values = {p.value for p in parts}
         verdict = ts_tests.title_verdict(title, *ts_tests.title_patterns(flag_key, untreated))
-        off_title = verdict == ts_tests.DELETE
+        about = _about_this_flag(title, group, root, context)
         if values == {_REMOVED}:
-            if evident and verdict == ts_tests.NAME:
-                # A title written as one identifier is never grounds to delete
-                # a test, nor to refuse over one: it is named.
-                found.append((node, UNPROVEN))
-            elif proven:
-                found.append((node, None if off_title else UNCORROBORATED))
-            elif evident and off_title:
-                found.append((node, UNPAIRED))
-            elif not _agrees(removed, kept, data) and _about_this_flag(title, group, root, context):
-                found.append((node, UNPROVEN))
+            decision = _removed_only(
+                node, title, verdict, about, removed, proven, evident, kept, group, root, context, clean
+            )
+            if decision is not _UNDECIDED:
+                found.append((node, decision))
             continue
-        if not evident:
+        if not clean and not all(_pins_removed(p.statements, context) for p in removed):
+            # A mock factory may be what a read sees; a part pinning the
+            # removed value itself still says which branch it runs.
             continue
-        if _UNKNOWN in values or len(proven) != len(evident):
-            # Both branches in one test, one of them asserting what only the
-            # deleted branch does: cut only what is proven, refuse otherwise.
-            found.append((node, UNSPLITTABLE))
+        own = _kept_senses([(node, [], parts)], data)
+        opposed = evident or [p for p in removed if _opposes(p, own, data)]
+        if _UNKNOWN in values:
+            # Both branches in one test, and a part whose branch cannot be
+            # read: nothing can be cut by the branch it runs.
+            if opposed:
+                found.append((node, UNSPLITTABLE))
             continue
+        # Both branches in one test, each part unmounted before the next: the
+        # parts that ran the removed branch are cut, whether or not anything
+        # proves they fail once the removal lands. Left in, each runs the
+        # kept branch under a title or assertions about the removed one.
         trim = _clean_split(preamble_of[node.id], parts, context)
-        found.append((node, trim if trim is not None else UNSPLITTABLE))
+        if trim is not None:
+            found.append((node, trim))
+        elif opposed:
+            found.append((node, UNSPLITTABLE))
     return found
+
+
+def _removed_only(node, title, verdict, about, removed, proven, evident, kept, group, root, context, clean):
+    """The decision for a test every part of which runs the removed branch:
+    ``None`` deletes it, :data:`UNPROVEN` names it, a string refuses with
+    that reason, :data:`_UNDECIDED` decides nothing.
+
+    A pair proves the test fails, and a title saying the flag is off
+    corroborates it. Without a pair, a title saying the flag is off is
+    grounds on its own, once the test asserts something and what the title
+    says is off can only be this flag (:func:`_names_this_flag_off`).
+    Two exceptions: a test whose every assertion the kept-branch tests of
+    its group make the same way passes once the removal lands, and is left;
+    and a title written as one identifier deletes only beside evidence (an
+    opposed query), its words being just as likely a component's name. A
+    title about the flag being off in a group setting only this flag, but
+    whose subject is not this flag's key or words only it has ("when the
+    flag is off"), is named, evidence or not, and in a file whose module
+    mock returns a literal too (:func:`_flag_is_the_subject`).
+    """
+    data = context.data
+    says_off = verdict is not None or about
+    if clean and proven:
+        return None if says_off else UNCORROBORATED
+    if not says_off:
+        return _UNDECIDED
+    identifier = ts_tests.is_identifier(title)
+    asserts = _asserts(removed, context)
+    if asserts and _names_this_flag_off(title, group, root, context) and not _agrees(removed, kept, data):
+        if not identifier or evident:
+            return None
+    # Its title says a flag is off, and its group sets this flag alone, but
+    # not in words only this flag's key has: named, for a person to judge,
+    # evidence or not, and in a file whose module mock returns a literal too.
+    named = about and _flag_is_the_subject(title, context) and not _agrees(removed, kept, data)
+    if not clean:
+        return UNPROVEN if named else _UNDECIDED
+    if evident and (identifier or named):
+        return UNPROVEN
+    if evident:
+        return UNPAIRED
+    if about and not _agrees(removed, kept, data):
+        return UNPROVEN
+    return _UNDECIDED
+
+
+def _asserts(parts: list[_Part], context: _Context) -> bool:
+    """Whether ``parts``, or a same-file helper they call, assert anything:
+    an ``expect``/``assert`` call, or a call to a helper named for one
+    (``expectNoA11yViolations()``)."""
+    statements = [s for p in parts for s in p.statements]
+    helpers = _helper_closure(statements, context.file, set()) or []
+    for scope in [*statements, *helpers]:
+        for node in _walk(scope):
+            if node.type != "call_expression":
+                continue
+            callee = node.child_by_field_name("function")
+            while callee is not None and callee.type == "member_expression":
+                callee = callee.child_by_field_name("object")
+            while callee is not None and callee.type == "call_expression":
+                callee = callee.child_by_field_name("function")
+                while callee is not None and callee.type == "member_expression":
+                    callee = callee.child_by_field_name("object")
+            if callee is not None and callee.type == "identifier" and re.match(
+                r"(?:expect|assert)", _text(callee, context.data)
+            ):
+                return True
+    return False
+
+
+def _pins_removed(scopes: list[Node], context: _Context) -> bool:
+    """Whether ``scopes`` themselves give the flag the removed value: an
+    override literal, or a helper call proven to pin it there."""
+    for node in (n for scope in scopes for n in _walk(scope)):
+        if ts_tests._pins(node, context.data, context.flag_key, context.untreated):
+            return True
+        if node.type == "call_expression" and context.calls.get((node.start_byte, node.end_byte)) == context.untreated:
+            return True
+    return False
+
+
+#: The node types a name read only as a type sits under (``typeof FLAGS_ON``).
+_TYPE_POSITIONS = frozenset(
+    {"type_annotation", "type_query", "type_arguments", "type_parameters", "type_alias_declaration", "generic_type"}
+)
+
+
+def _switches(statements: list[Node], root: Node, context: _Context) -> bool:
+    """Whether a test renders the removed branch, asserts something there,
+    and then hands a setter the kept value, switching the flag mid-test.
+
+    The test renders once, and gives the flag no value but through
+    constants outside it (:func:`_held`) each holding the kept literal
+    for the flag alone. Every read of one is an argument of a call that is
+    not a render, in a statement after the render's, and an assertion
+    comes between the render and the first of them: until then the
+    registry's default, the removed value, is what the tree ran. Once the
+    removal lands the constant holds nothing for the flag, the switch does
+    nothing, and the assertion made before it fails."""
+    data = context.data
+    if context.default.literal != context.untreated or not context.held:
+        return False
+    rendering = [n for n, s in enumerate(statements) if _render_calls(s, context)]
+    if len(rendering) != 1 or len(_render_calls(statements[rendering[0]], context)) != 1:
+        return False
+    first = rendering[0]
+    helpers = _helper_closure(statements, context.file, set())
+    if helpers is None:
+        return False
+    keys = (context.flag_key, *context.default.siblings)
+    switch_at: int | None = None
+    for n, statement in enumerate(statements):
+        for node in _walk(statement):
+            if any(_sets_key(node, data, key) for key in keys) or (
+                node.type == "string" and _literal_text(node, data) in keys
+            ):
+                return False
+            if node.type == "call_expression" and (node.start_byte, node.end_byte) in context.calls:
+                return False
+            if node.type not in _NAMES or _text(node, data) not in context.held:
+                continue
+            if _in_type(node, statement):
+                continue
+            if n <= first or _held_literal(_text(node, data), root, context) != context.treated:
+                return False
+            call = node.parent.parent if node.parent is not None and node.parent.type == "arguments" else None
+            if call is None or call.type != "call_expression" or _render_calls(call, context):
+                return False
+            switch_at = n if switch_at is None else min(switch_at, n)
+    for helper in helpers:
+        if any(_sets_key(node, data, key) for node in _walk(helper) for key in keys) or any(
+            node.type in _NAMES and _text(node, data) in context.held for node in _walk(helper)
+        ):
+            return False
+    if switch_at is None:
+        return False
+    between = [_Part(statements[first:switch_at], _REMOVED)]
+    return _asserts(between, context)
+
+
+def _in_type(node: Node, stop: Node) -> bool:
+    ancestor = node.parent
+    while ancestor is not None and ancestor.id != stop.id:
+        if ancestor.type in _TYPE_POSITIONS:
+            return True
+        ancestor = ancestor.parent
+    return False
+
+
+def _held_literal(name: str, root: Node, context: _Context) -> str | None:
+    """The literal a constant outside every test (:func:`_held`) gives the
+    flag in its own object, ``const FLAGS_ON = { 'k': true }``; ``None`` when
+    it holds anything else, another flag's value or a spread included."""
+    data = context.data
+    for node in _walk(root):
+        if node.type != "variable_declarator":
+            continue
+        target = node.child_by_field_name("name")
+        value = node.child_by_field_name("value")
+        if target is None or _text(target, data) != name or value is None or value.type != "object":
+            continue
+        members = _plain(value)
+        if len(members) != 1 or members[0].type != "pair" or not _sets_key(members[0], data, context.flag_key):
+            return None
+        literal = members[0].child_by_field_name("value")
+        return literal.type if literal is not None and literal.type in ("true", "false") else None
+    return None
 
 
 @dataclass
@@ -634,6 +1030,40 @@ class _Context:
     renders: frozenset[str]
     #: The constants outside the tests holding a value for the flag (:func:`_held`).
     held: frozenset[str] = frozenset()
+    #: The bytes of each argument (or option) through which a helper call
+    #: pins the flag (:func:`_pin_spans`): the run takes them out.
+    pin_spans: frozenset[tuple[int, int]] = frozenset()
+
+
+def _pin_spans(root: Node, data: bytes, flag_key: str, source: str, language: str) -> frozenset[tuple[int, int]]:
+    """The bytes of each boolean literal a helper call passes for a parameter
+    (or an option) proven to feed the flag's override
+    (:func:`~flag_cleanup.ts_param_pins.find_parameter_pins`), with the
+    separator beside it: what the run takes out of ``renderWithFlag(false)``
+    and ``renderGate({ on: false })``. Two calls that differ only there run
+    the same code once the removal lands."""
+    spans: set[tuple[int, int]] = set()
+    for pin in find_parameter_pins(source, language, flag_key):
+        for call in _pin_calls(root, data, pin.function):
+            arguments = ts_option_params.elements(call.child_by_field_name("arguments"))
+            argument = arguments[pin.index] if len(arguments) > pin.index else None
+            if argument is None:
+                continue
+            target = argument
+            if pin.option:
+                passed = ts_option_params.passed(argument, pin.parameter, data)
+                target = passed.pair if passed is not None else None
+                if target is None:
+                    continue
+                value = target.child_by_field_name("value")
+                if value is None or value.type not in ("true", "false"):
+                    continue
+            elif argument.type not in ("true", "false"):
+                continue
+            span = ts_option_params.element_span(target)
+            if span is not None:
+                spans.add(span)
+    return frozenset(spans)
 
 
 def _testing_library_renders(root: Node, data: bytes) -> frozenset[str]:
@@ -770,17 +1200,23 @@ def _separator(statement: Node, data: bytes) -> bool:
 
 
 def _render_calls(scope: Node, context: _Context) -> list[Node]:
-    """The calls in ``scope`` that render: Testing Library's ``render``, or a
-    same-file helper whose own body calls it."""
+    """The calls in ``scope`` that render: Testing Library's ``render``, a
+    ``rerender`` (``rerender(…)``, ``view.rerender(…)``), or a same-file
+    helper whose own body calls ``render``."""
     found = []
     for node in _walk(scope):
         if node.type != "call_expression":
             continue
         callee = node.child_by_field_name("function")
+        if callee is not None and callee.type == "member_expression":
+            prop = callee.child_by_field_name("property")
+            if prop is not None and _text(prop, context.data) == "rerender":
+                found.append(node)  # `view.rerender(<X />)`
+            continue
         if callee is None or callee.type != "identifier":
             continue
         name = _text(callee, context.data)
-        if name in context.renders:
+        if name in context.renders or name == "rerender":
             found.append(node)
             continue
         helper = _resolve(name, node, context.data)
@@ -813,6 +1249,42 @@ def _split(statements: list[Node], context: _Context) -> tuple[list[Node], list[
     return preamble, [part for part in parts if part]
 
 
+def _segments(part: list[Node], context: _Context) -> list[_Part] | None:
+    """``part`` split before each statement that renders, with the branch
+    each piece runs, when it renders more than once with nothing unmounted
+    between (two ``render`` calls, or a ``rerender``); ``None`` otherwise, or
+    when one statement renders twice. A ``rerender`` giving the flag no value
+    of its own runs the branch the render before it ran (:func:`_value`)."""
+    starts = []
+    for n, statement in enumerate(part):
+        rendered = _render_calls(statement, context)
+        if len(rendered) > 1:
+            return None
+        if rendered:
+            starts.append((n, rendered[0]))
+    if len(starts) < 2:
+        return None
+    segments = []
+    for index, (start, call) in enumerate(starts):
+        end = starts[index + 1][0] if index + 1 < len(starts) else len(part)
+        pieces = part[: end] if index == 0 else part[start:end]
+        inherits = _rerender(part[start], context)
+        previous = segments[-1].value if inherits and segments else None
+        if inherits and previous is None:
+            return None
+        segments.append(_Part(pieces, _value(pieces, context, inherits=previous)))
+    return segments
+
+
+def _rerender(statement: Node, context: _Context) -> bool:
+    """Whether the render ``statement`` holds is a ``rerender``."""
+    rendered = _render_calls(statement, context)
+    callee = rendered[0].child_by_field_name("function") if len(rendered) == 1 else None
+    if callee is not None and callee.type == "member_expression":
+        callee = callee.child_by_field_name("property")
+    return callee is not None and _text(callee, context.data) == "rerender"
+
+
 def _gives_value(scope: Node, context: _Context) -> bool:
     """Whether ``scope`` could give this flag, or another, a value."""
     keys = (context.flag_key, *context.default.siblings)
@@ -823,9 +1295,11 @@ def _gives_value(scope: Node, context: _Context) -> bool:
     )
 
 
-def _value(part: list[Node], context: _Context) -> str:
+def _value(part: list[Node], context: _Context, *, inherits: str | None = None) -> str:
     """Which branch ``part`` runs: from its own overrides and the helpers it
-    calls, or the registry's default when it gives the flag no value."""
+    calls, or the registry's default when it gives the flag no value. A
+    ``rerender`` keeps the tree's wrapper, so one giving no value of its own
+    runs the branch before it, ``inherits``."""
     data, flag_key, calls = context.data, context.flag_key, context.calls
     rendered = [r for s in part for r in _render_calls(s, context)]
     if len(rendered) != 1:
@@ -869,6 +1343,8 @@ def _value(part: list[Node], context: _Context) -> str:
     if parameter_pin and not pinned:
         return _UNKNOWN
     if not values:
+        if inherits is not None:
+            return inherits
         if context.default.literal == context.untreated:
             return _REMOVED
         if context.default.literal == context.treated:
@@ -953,6 +1429,100 @@ def _about_this_flag(title: str, group: Node, root: Node, context: _Context) -> 
     return keys == {context.flag_key}
 
 
+#: A subject noun that may follow a run of the key's words ("the permanence
+#: gate is off").
+_BARE_NOUNS = r"(?:feature[\s_-]+flag|flag|gate|feature)"
+#: Verbs of being that may sit between the subject and the state.
+_BEING = r"(?:[\s_-]+(?:is|are|was|were|stays?|remains?|still|gets|got|been|being|has))*"
+
+
+def _flag_is_the_subject(title: str, context: _Context) -> bool:
+    """Whether what ``title`` says is off is a flag: "the flag", "its gate",
+    "the feature", or words of this flag's key, which other keys may have
+    too ("when analytics is off"); not a UI noun ("when the toggle is
+    switched off")."""
+    words = [w for w in ts_tests._key_words(context.flag_key) if len(w) > 1 and not w.isdigit()]
+    subjects = [_BARE_NOUNS, *(re.escape(w) for w in words)]
+    state = rf"[\s_-]+(?:{ts_tests._STATES[context.untreated]})\b"
+    pattern = re.compile(
+        rf"\b(?:{'|'.join(subjects)})(?:[\s_-]+{_BARE_NOUNS})?\b{_BEING}{state}", re.IGNORECASE
+    )
+    return any(pattern.search(text) for text in (title, ts_tests.as_prose(title)))
+
+
+def _names_this_flag_off(title: str, group: Node, root: Node, context: _Context) -> bool:
+    """Whether ``title`` says THIS flag is off, in words of its key that no
+    other key could be, for a test deleted on its title with no pair beside
+    it.
+
+    The subject is the key itself (``when web-flag-permanence is off``) or
+    all its words (``when web flag permanence is off``), a flag noun after
+    them or not; or a shorter run of the key's words that includes one no
+    other key the run knows of has, in any inflection
+    (:func:`ts_tests.shares_a_word`), followed by a flag
+    noun (``when the permanence gate is off``). Only verbs of being may
+    stand between the subject and the state. A bare "the flag", "its gate" or "the
+    feature" never is: it can be another flag's, or no flag at all ("renders
+    nothing when the gate is disabled"), and such a test is named for a
+    person to judge.
+    """
+    if ts_tests.hedged(title):
+        return False
+    flag_key, untreated = context.flag_key, context.untreated
+    if ts_tests.title_verdict(title, *ts_tests.title_patterns(flag_key, untreated, generic=False)) is not None:
+        return True
+    state = rf"[\s_-]+(?:{ts_tests._STATES[untreated]})\b"
+    words = ts_tests._key_words(flag_key)
+    if not words:
+        return False
+    texts = {title, ts_tests.as_prose(title)}
+    others = [set(ts_tests._key_words(key)) for key in context.default.siblings if key != flag_key]
+    # The key's words in full, its namespace or not, are the key spelled out,
+    # bounded as the key is (`web-flag-permanence-v2` is another key) and
+    # followed by nothing but a flag noun and verbs of being before the state.
+    # Without the namespace, only when no other key has every one of them
+    # (`flag-permanence` beside `web-flag-permanence`).
+    whole = {
+        r"[\s_-]+".join(map(re.escape, words[i:]))
+        for i in (0, 1)
+        if i == 0 or (len(words) > 2 and not any(set(words[1:]) <= other for other in others))
+    }
+    spelled = re.compile(
+        rf"{_KEY_START}(?:{'|'.join(sorted(whole, key=len, reverse=True))}){_KEY_END}"
+        rf"(?:[\s_-]+{_FLAG_NOUNS})?{_BEING}{state}",
+        re.IGNORECASE,
+    )
+    if any(spelled.search(text) for text in texts):
+        return True
+    # A shorter run of the key's words names it only as a flag: a flag noun
+    # right after it ("when the permanence flag is off"). Alone, the word may
+    # be a permission or a plan's ("when export is disabled for viewers").
+    shared = set().union(*others)
+    distinctive = {
+        w for w in words[1:] if len(w) > 1 and not w.isdigit() and not ts_tests.shares_a_word(w, shared)
+    } - ts_tests._NOT_QUALIFIERS
+    runs = {
+        r"[\s_-]+".join(map(re.escape, words[i:j]))
+        for i in range(len(words)) for j in range(i + 1, len(words) + 1)
+        if distinctive & set(words[i:j])
+    }
+    if not runs:
+        return False
+    run = "|".join(sorted(runs, key=len, reverse=True))
+    pattern = re.compile(
+        rf"{_KEY_START}(?:{run})[\s_-]+{_FLAG_NOUNS}{_KEY_END}{_BEING}{state}", re.IGNORECASE
+    )
+    return any(pattern.search(text) for text in texts)
+
+
+#: What may sit between the key's words and the state.
+_FLAG_NOUNS = r"(?:feature[\s_-]+flag|flag|toggle|gate)"
+#: The bounds of a key, or of its words, in a title: `\b` fires at a hyphen,
+#: so it would let `web-flag-permanence-v2` stand for `web-flag-permanence`.
+_KEY_START = r"(?<![A-Za-z0-9_-])"
+_KEY_END = r"(?![A-Za-z0-9_-])"
+
+
 def _words_of(flag_key: str) -> set[str]:
     """The words of ``flag_key`` that can name it in a title: not its first
     (usually a namespace), nor a subject, state or generic word."""
@@ -994,19 +1564,31 @@ def _named_state_pattern(words: set[str], state: str, *, subjects: bool) -> re.P
 def _keys_set_directly(group: Node, root: Node, context: _Context) -> set[str]:
     """The flags, of this one and the ones the run knows of, that the code
     directly in ``group`` sets: by an override, a constant holding one, or a
-    helper call pinning this flag. A nested group's code is its own."""
+    helper call pinning this flag, or through a same-file helper it calls
+    (``renderWithPermanence()``, its override written outside the group). A
+    nested group's code is its own."""
     data = context.data
     keys = (context.flag_key, *context.default.siblings)
     found: set[str] = set()
     nested = [n for n in _walk(group) if n.id != group.id and n.type == "call_expression" and _is_group(n, data)]
+    calls: list[Node] = []
     for node in _walk(group):
         if any(_contains(inner, node) for inner in nested):
             continue
         for key in keys:
             if _sets_key(node, data, key):
                 found.add(key)
-        if node.type == "call_expression" and (node.start_byte, node.end_byte) in context.calls:
-            found.add(context.flag_key)
+        if node.type == "call_expression":
+            calls.append(node)
+            if (node.start_byte, node.end_byte) in context.calls:
+                found.add(context.flag_key)
+    for helper in _helper_closure(calls, context.file, set()) or []:
+        if _contains(group, helper):
+            continue
+        for node in _walk(helper):
+            for key in keys:
+                if _sets_key(node, data, key):
+                    found.add(key)
     return found
 
 
@@ -1075,7 +1657,10 @@ def _normalised(statement: Node, context: _Context) -> str:
     an argument that override's removal leaves ``{}`` where the same-file
     callee's parameter defaults to ``{}`` (an explicit ``{}`` there too)."""
     data = context.data
-    cuts: list[tuple[int, int]] = []
+    cuts: list[tuple[int, int]] = [
+        span for span in context.pin_spans
+        if statement.start_byte <= span[0] and span[1] <= statement.end_byte
+    ]
     for node in _walk(statement):
         if node.type == "pair" and _keyed_by(node, data, context.flag_key):
             value = node.child_by_field_name("value")
@@ -1188,6 +1773,11 @@ def _expectation(node: Node, data: bytes, waited: bool):
                 sense = "absent" if negated else "present"
             elif matcher in _ABSENT_MATCHERS:
                 sense = "present" if negated else "absent"
+            elif verb in ("get", "find"):
+                # `expect(screen.getByRole(…)).toHaveAttribute(…)`: whatever
+                # the matcher says, its subject threw unless the element was
+                # there, so the statement asserts presence too.
+                sense = "present"
             else:
                 return None
             if verb in ("get", "find") and sense == "absent":
@@ -1328,19 +1918,116 @@ def _clean_split(preamble: list[Node], parts: list[_Part], context: _Context):
                 return None
             if after and name not in allowed:
                 return None
-    ordered = sorted(cut, key=lambda s: index[s.id])
+    stranded = _stranded_locals([s for s in order if s not in cut], cut, data)
+    if stranded is None:
+        return None
+    ordered = sorted([*cut, *stranded], key=lambda s: index[s.id])
     return (
         tuple(index[s.id] for s in ordered),
         len(order),
-        tuple(_loose(_text(s, data), context.flag_key) for s in ordered),
+        tuple(_loose(_unpinned_text(s, context), context.flag_key) for s in ordered),
     )
+
+
+#: Calls whose result a test binds without anything else depending on the
+#: call having run: a mock function, a user-event session.
+_INERT_CALLS = frozenset({"vi.fn", "jest.fn", "userEvent.setup"})
+
+
+def _stranded_locals(remaining: list[Node], cut: list[Node], data: bytes) -> list[Node] | None:
+    """The declarations among ``remaining`` (a test body's statements the cut
+    leaves) that only the cut statements read: they go with the cut, or the
+    unused local fails lint. ``None`` when one cannot go: its initializer
+    may do something the kept code depends on (``vi.spyOn(…)``), or it
+    declares a name something kept still reads beside one nothing does.
+    A local nothing read before the cut either is the file's own business.
+    """
+    gone = list(cut)
+    while True:
+        left = [s for s in remaining if s not in gone]
+        found = None
+        for statement in left:
+            names = _declares(statement, data)
+            if not names or statement.type not in ("lexical_declaration", "variable_declaration"):
+                continue
+            others = [o for o in left if o != statement]
+            unread = {n for n in names if not _reads(others, n, data)}
+            if not unread or not any(_reads(gone, n, data) for n in unread):
+                continue
+            if unread != names or not all(_inert(d.child_by_field_name("value"), data) for d in _declarators(statement)):
+                return None
+            found = statement
+            break
+        if found is None:
+            return [s for s in gone if s not in cut]
+        gone.append(found)
+
+
+def _declarators(statement: Node) -> list[Node]:
+    return [c for c in statement.named_children if c.type == "variable_declarator"]
+
+
+def _reads(scopes: list[Node], name: str, data: bytes) -> bool:
+    """Whether ``scopes`` mention ``name`` anywhere but as a declared name."""
+    for scope in scopes:
+        for node in _walk(scope):
+            if node.type in ("identifier", "shorthand_property_identifier") and _text(node, data) == name:
+                parent = node.parent
+                if parent is not None and parent.type == "variable_declarator" and parent.child_by_field_name("name") == node:
+                    continue
+                return True
+    return False
+
+
+def _inert(value: Node | None, data: bytes) -> bool:
+    """Whether evaluating ``value`` does nothing anything else could see."""
+    if value is None:
+        return True
+    kind = value.type
+    if kind in ("arrow_function", "function_expression", "function", "string", "number", "true", "false",
+                "null", "undefined", "identifier", "regex"):
+        return True
+    if kind == "template_string":
+        return not any(c.type == "template_substitution" for c in value.named_children)
+    if kind in ("parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"):
+        return bool(value.named_children) and _inert(value.named_children[0], data)
+    if kind == "array":
+        return all(_inert(c, data) for c in value.named_children)
+    if kind == "object":
+        for member in value.named_children:
+            if member.type == "pair":
+                if not _inert(member.child_by_field_name("value"), data):
+                    return False
+            elif member.type not in ("shorthand_property_identifier", "method_definition", "comment"):
+                return False
+        return True
+    if kind == "call_expression":
+        callee = value.child_by_field_name("function")
+        arguments = value.child_by_field_name("arguments")
+        return (
+            callee is not None
+            and re.sub(r"\s", "", _text(callee, data)) in _INERT_CALLS
+            and (arguments is None or all(_inert(c, data) for c in arguments.named_children))
+        )
+    return False
+
+
+def _unpinned_text(statement: Node, context: _Context) -> str:
+    """``statement``'s text without the arguments through which a helper
+    call pins the flag (:func:`_pin_spans`), which the run takes out."""
+    raw = context.data[statement.start_byte : statement.end_byte]
+    base = statement.start_byte
+    inside = [s for s in context.pin_spans if base <= s[0] and s[1] <= statement.end_byte]
+    for start, end in sorted(_outermost(inside), reverse=True):
+        raw = raw[: start - base] + raw[end - base :]
+    return raw.decode("utf-8")
 
 
 def _observes(statement: Node, context: _Context) -> bool:
     """A statement that renders with Testing Library's own ``render``, waits,
     queries, asserts or unmounts, and calls nothing else. A same-file helper
-    called inside the render's own arguments (a wrapper factory) may only
-    declare and return."""
+    called inside the render's own arguments (a wrapper factory), or one that
+    renders in its place, may only declare and return."""
     data = context.data
     if statement.type == "lexical_declaration":
         declarators = [d for d in _plain(statement) if d.type == "variable_declarator"]
@@ -1369,6 +2056,11 @@ def _observes(statement: Node, context: _Context) -> bool:
             if name in context.renders or name in _OBSERVERS or _QUERY.match(name):
                 continue
             if any(_contains(r, node) for r in renders) and _declares_only(name, node, context):
+                continue
+            if any(r.id == node.id for r in _render_calls(statement, context)) and _declares_only(
+                name, node, context
+            ):
+                # A same-file render helper that only declares and returns.
                 continue
             return False
         if callee.type == "member_expression":

@@ -79,7 +79,7 @@ from typing import Protocol
 
 import httpx
 
-from flag_cleanup import cs_mention_sinks, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
+from flag_cleanup import cs_mention_sinks, diff_fold, git_ops, github_ops, go_key_slots, go_scope, go_setters, inert_calls, inert_load, jvm_entry_accessors, key_proof, mock_stubs, nesting, rule_synthesis, prerequisite_hold, report_paths, removed_refusals, ruby_owner_reach, source_index, ts_flag_maps, ts_key_names, trusted_accessors, trusted_loggers, ts_workspace, wildcard_stubs, wrapper_csharp, wrapper_python
 from flag_cleanup.constant_wrappers import (
     ConstantWrapper,
     find_constant_wrappers,
@@ -109,6 +109,7 @@ from flag_cleanup.github_ops import (
 from flag_cleanup.run_context import resolve_forge
 from flag_cleanup import ts_table_keys
 from flag_cleanup.piranha_runner import (
+    file_diff,
     key_holders_among,
     KNOWN_EXTENSIONS,
     PiranhaTransformError,
@@ -1920,7 +1921,7 @@ def piranha_transform(
         # ever be shown, and printing it in a dry run would advertise a change
         # this tool has just decided not to make.
         yield (
-            ("" if transform_error is not None else "".join(diff_parts)),
+            ("" if transform_error is not None else _folded_diff(diff_parts, config, snapshot)),
             transform_error,
             snapshot,
             # Dropped alongside the diff when the flag was refused: nothing
@@ -1966,6 +1967,50 @@ def piranha_transform(
         go_setters.done_proving(proving)
         cs_mention_sinks.FLAG_SPELLINGS.reset(spellings)
         _undo_transform(config, snapshot, pending=None)
+
+
+def _folded_diff(parts: list[str], config: Config, snapshot: git_ops.WorktreeSnapshot) -> str:
+    """The passes' diffs as one patch with one section per file
+    (:mod:`flag_cleanup.diff_fold`), read while the removal is still on disk.
+
+    A file two passes changed is shown from the snapshot's bytes to the file
+    as it is now. Each pass spells its paths from the repository root (the
+    swept directory outside a checkout); with more than one such root a path
+    could name two files, so the diffs are then joined as they came.
+    """
+    roots = set()
+    for directory in config.directories:
+        root = report_paths.repository_root(directory)
+        if root is None:
+            root = os.path.dirname(directory) if os.path.isfile(directory) else directory
+        roots.add(os.path.abspath(root))
+    if len(roots) != 1:
+        return "".join(parts)
+    (root,) = roots
+
+    # The snapshot spells a file the way the run reached it (through a
+    # symlinked directory, say) while git reports the root resolved, so both
+    # are compared resolved.
+    captured = {os.path.realpath(path): (path, data) for path, data in snapshot.contents.items()}
+
+    def render(rel: str) -> str | None:
+        found = captured.get(os.path.realpath(os.path.join(root, rel)))
+        if found is None:
+            return None
+        path, before = found
+        try:
+            # Bytes, decoded: a text read would turn CRLF and a lone CR into
+            # LF, and show every line of such a file as rewritten.
+            original = before.decode("utf-8")
+            gone = not os.path.lexists(path)
+            final = "" if gone else Path(path).read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        if original == final and not gone:
+            return ""
+        return file_diff(rel, original, final, gone=gone)
+
+    return diff_fold.fold(parts, render)
 
 
 def _refuse_ambiguous_accessors(candidate: Candidate, config: Config) -> None:
@@ -2446,6 +2491,7 @@ def _run_passes(plan, candidate, config, known_flag_keys, entries, code_key, fla
             negated_accessors=config.negated_accessors,
             member_accessors=config.member_accessors,
             ready_members=config.ready_members,
+            languages=tuple(config.languages),
         )
         outcomes.append(
             replace(

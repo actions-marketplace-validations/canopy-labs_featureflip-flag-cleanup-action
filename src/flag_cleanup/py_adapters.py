@@ -172,7 +172,7 @@ def facts(source: str, module: str | None = None) -> list[dict[str, str]]:
     if not any(name in source for name in (*_ADAPTERS, *_MODULES)):
         return []
     try:
-        tree = ast.parse(python_view.view(source))
+        tree = python_view.parse(source)
     except (SyntaxError, ValueError):
         return []
     tokens = _name_tokens(source)

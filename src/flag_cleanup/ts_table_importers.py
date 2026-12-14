@@ -2110,12 +2110,6 @@ def _load_result(
     (``import()``, ``importActual``) is followed only through its ``await``:
     ``.then`` hands the module to a callback, and a name bound to the promise
     is no namespace."""
-    if not _synchronous(node, _require_makers(_root_of(node))):
-        carried = _CARRIED_EXPORTS.get()
-        if carried is None or "then" in carried:
-            # A promise of a module whose namespace has a `then` calls it
-            # with the namespace as `this`, awaited or not.
-            return f"the module loaded by `{_text(node)[:40]}` in {unit.path} may be a thenable: resolving the load calls its `then` with the module"
     holder = node.parent
     top = node
     function = node.child_by_field_name("function")
@@ -2124,6 +2118,13 @@ def _load_result(
     while holder is not None and holder.type in ("await_expression", *_TRANSPARENT):
         awaited = awaited or holder.type == "await_expression"
         top, holder = holder, holder.parent
+    if awaited or not _synchronous(node, _require_makers(_root_of(node))):
+        carried = _CARRIED_EXPORTS.get()
+        if carried is None or "then" in carried:
+            # A promise of a module, or the module itself awaited
+            # (`await require(x)`), calls a `then` it has with the module as
+            # `this`, awaited or not.
+            return f"the module loaded by `{_text(node)[:40]}` in {unit.path} may be a thenable: resolving the load calls its `then` with the module"
     if holder is not None and holder.type == "expression_statement":
         return None  # loaded for its effects: nothing reads the result
     if holder is not None and holder.type == "unary_expression" and _text(holder).startswith("void"):

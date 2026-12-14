@@ -2024,6 +2024,15 @@ def _attribute_residues(source: str, language: str) -> int:
     return count
 
 
+def _dangling_names(before: str, after: str) -> bool:
+    """Whether the rewrite left more code reading a name nothing binds than the source had
+    (:mod:`flag_cleanup.python_dangling`). Imported here: that module reads Python through
+    :mod:`flag_cleanup.python_view`, which imports this one."""
+    from flag_cleanup import python_dangling
+
+    return python_dangling.count(after) > python_dangling.count(before)
+
+
 def _assigns_an_entry(assignment: Node) -> bool:
     """Whether ``assignment`` stores into a subscript: ``context["k"] = True``.
 
@@ -4333,6 +4342,12 @@ def refusal_reason(
         return (
             "the removal stopped part-way: the flag read became a literal stored in an "
             "attribute (self.x = True), and the reads of that attribute are not folded"
+        )
+    if language == "python" and _dangling_names(before, after):
+        return (
+            "the removal stopped part-way: the fold left code after an unconditional `return` or "
+            "`raise` that reads a name only the removed code bound, which a linter reports as an "
+            "undefined name"
         )
     if _called_literals(after, language) > _called_literals(before, language):
         return (

@@ -170,7 +170,7 @@ def _literal_binding_names(source: str) -> set[tuple[tuple[str, ...], str]] | No
     function of a module where any one of them already held a literal.
     """
     try:
-        tree = ast.parse(python_view.view(source))
+        tree = python_view.parse(source)
     except (SyntaxError, ValueError):
         return None
     return {
@@ -321,7 +321,7 @@ def new_settled_bindings(before: str, after: str) -> frozenset[tuple[int, int]]:
     then counted as before.
     """
     try:
-        tree = ast.parse(python_view.view(before))
+        tree = python_view.parse(before)
     except (SyntaxError, ValueError):
         return frozenset()
     kept = frozenset(_decided_tests(tree).items())
@@ -348,7 +348,7 @@ _Tests = frozenset[tuple[tuple[tuple[str, ...], str], int]]
 def _kept_tests(before: str) -> _Tests | None:
     """:func:`_decided_tests` of ``before``, hashable; ``None`` if unparseable."""
     try:
-        return frozenset(_decided_tests(ast.parse(python_view.view(before))).items())
+        return frozenset(_decided_tests(python_view.parse(before)).items())
     except (SyntaxError, ValueError):
         return None
 
@@ -360,7 +360,7 @@ def _settled(
     """``(line, column, scope path, name, value)`` of each settled binding.
     ``kept`` are the literal-holding tests the file had before the transform."""
     try:
-        tree = ast.parse(python_view.view(source))
+        tree = python_view.parse(source)
     except (SyntaxError, ValueError):
         return frozenset()
     statements = _scoped_statements(tree)
@@ -691,9 +691,10 @@ class _Analysis:
         # Newer syntax elsewhere in the file is read through a same-length view,
         # so every offset holds in `source` (see `python_view`). Tokens still
         # come from `source`, so a name only the view hides is still counted.
-        analysed = python_view.view(source)
+        analysed, tree = python_view.analysed(source)
+        if tree is None:
+            return None
         try:
-            tree = ast.parse(analysed)
             table = symtable.symtable(analysed, "<inline>", "exec")
         except (SyntaxError, ValueError):
             return None

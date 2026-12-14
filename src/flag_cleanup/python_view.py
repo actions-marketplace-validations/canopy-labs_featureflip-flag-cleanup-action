@@ -39,9 +39,27 @@ from flag_cleanup import syntax
 def view(source: str) -> str:
     """``source`` if this interpreter parses it, else the same-length view of it
     described in the module docstring when that parses, else ``source``."""
+    return analysed(source)[0]
+
+
+def parse(source: str) -> ast.Module:
+    """``ast.parse`` of :func:`view` of ``source``, parsing a source this
+    interpreter reads ONCE (``ast.parse(view(source))`` parsed it twice).
+
+    Raises what ``ast.parse`` raises when neither the source nor its view parse.
+    """
+    analysed_source, tree = analysed(source)
+    return tree if tree is not None else ast.parse(analysed_source)
+
+
+def analysed(source: str) -> tuple[str, ast.Module | None]:
+    """``(view of source, its tree)``; the tree is ``None`` when nothing parsed.
+
+    One parse for a source this interpreter reads, which is nearly every file:
+    the tree that proved it readable is the tree the caller wanted.
+    """
     try:
-        ast.parse(source)
-        return source
+        return source, ast.parse(source)
     except (SyntaxError, ValueError):
         pass
     data = bytearray(source.encode("utf-8"))
@@ -58,10 +76,9 @@ def view(source: str) -> str:
                 data[position : position + 1] = b"f" if prefix[index : index + 1] == b"t" else b"F"
     rewritten = data.decode("utf-8")
     try:
-        ast.parse(rewritten)
+        return rewritten, ast.parse(rewritten)
     except (SyntaxError, ValueError):
-        return source
-    return rewritten
+        return source, None
 
 
 def _blank(data: bytearray, start: int, end: int) -> None:

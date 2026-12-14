@@ -620,6 +620,16 @@ def _java_import_candidates(root: Node, source_bytes: bytes) -> list[Candidate]:
     return candidates
 
 
+#: Packages whose exports are never what a JSX element calls: Testing
+#: Library's queries, ``render``, ``cleanup``, ``fireEvent``, ``act`` and the
+#: rest drive a component, they do not build elements. A named specifier from
+#: one of them is not held back by the classic-runtime guard when its group
+#: keeps another (``import { cleanup, render } from "@testing-library/react"``
+#: once a deleted test took the last ``cleanup()``). A compiler config or a
+#: ``@jsx`` pragma that did name one is still honoured, by ``_jsx_factories``.
+_NEVER_A_FACTORY_SCOPES = ("@testing-library/",)
+
+
 def _ts_import_candidates(
     root: Node,
     source_bytes: bytes,
@@ -866,6 +876,7 @@ def _ts_import_candidates(
                         holds_jsx
                         and emptied is None
                         and local.text.decode("utf-8", "replace") not in key_constants
+                        and not (loads or "").startswith(_NEVER_A_FACTORY_SCOPES)
                     ):
                         continue
                     candidates.append(
@@ -942,6 +953,51 @@ def _jsx_factories(
         for value in config.get(option, frozenset({None})):
             names |= defaults if value is None else {value.split(".", 1)[0].strip()}
     return frozenset(names)
+
+
+def _read_without_a_spelling(
+    source: str,
+    candidate: Candidate,
+    language: str,
+    configured: Callable[[], dict[str, frozenset[str | None]]] | None,
+    automatic: Callable[[], bool] | None,
+    facts: dict,
+) -> bool:
+    """Whether a TS-family local can be read with no mention of its name.
+
+    * A classic-runtime JSX element compiles to a call of the file's factory
+      (``h`` for ``jsxFactory: "h"`` or ``@jsx h``), so ``const h = …`` is
+      read by every element and by no spelled call. The same names
+      :func:`_jsx_factories` gives an import.
+    * A file that spells ``eval`` or the ``Function`` constructor can call a
+      function-valued local by a string.
+
+    ``facts`` memoises both answers for the text being tidied: they depend on
+    the file, not the candidate.
+    """
+    if source not in facts:
+        root = _shared_parse(source, language)
+        holds_jsx = b"</" in source.encode("utf-8") or b"/>" in source.encode("utf-8")
+        factories = (
+            _jsx_factories(root, configured)
+            if holds_jsx and not _automatic_runtime(root, automatic)
+            else frozenset()
+        )
+        facts.clear()
+        facts[source] = (factories, _spells_dynamic_code(root))
+    factories, dynamic = facts[source]
+    if candidate.name in factories:
+        return True
+    if not dynamic:
+        return False
+    return any(node.type in _TS_FUNCTION_VALUES for node in _initializer_nodes(source, candidate, language))
+
+
+def _spells_dynamic_code(root: Node) -> bool:
+    """Whether a TS-family file names ``eval`` or the ``Function`` constructor."""
+    return any(
+        node.type == "identifier" and node.text in (b"eval", b"Function") for node in _walk(root)
+    )
 
 
 def _spells_eval(root: Node) -> bool:
@@ -1631,6 +1687,13 @@ _INERT_NODES = frozenset({
     "array", "pair",
 })
 
+#: A TS/JS function VALUE as a whole initializer: an arrow function or a
+#: function expression. Its body is not run by creating it, so the declaration
+#: is inert whatever the body holds.
+_TS_FUNCTION_VALUES = frozenset({
+    "arrow_function", "function_expression", "function", "generator_function",
+})
+
 #: Node types an inert initializer may be WRAPPED in without becoming
 #: effectful. Kept separate from `_INERT_NODES` because these carry no value of
 #: their own — they are punctuation around one, so they are judged ENTIRELY by
@@ -1852,7 +1915,14 @@ def is_inert(candidate: Candidate, source: str, language: str) -> bool:
     if candidate.initializer is None:
         return True
     nodes = _initializer_nodes(source, candidate, language)
-    return bool(nodes) and all(_subtree_is_inert(node, language) for node in nodes)
+    return bool(nodes) and all(
+        _subtree_is_inert(node, language)
+        # Creating a function runs none of its body: a default parameter or a
+        # call inside is evaluated only when it is called, and nothing calls a
+        # value nothing reads.
+        or (language in _TS_MODULE_LANGUAGES and node.type in _TS_FUNCTION_VALUES)
+        for node in nodes
+    )
 
 
 def _initializer_nodes(
@@ -4753,6 +4823,8 @@ def _matching_scope(
         return _module_scopes(before, current, candidate_node, language)
     name = _scope_key(current_scope, language)
     if name is None:
+        if language in _TS_MODULE_LANGUAGES:
+            return _declared_once_scopes(before, current, candidate, current_scope, language)
         return None
     matches = _scopes_named(before, language, current_scope.type).get(name, [])
     if len(matches) != 1:
@@ -4765,6 +4837,56 @@ def _matching_scope(
     if header_scope is not None:
         current_scope = header_scope
     return (matches[0].start_byte, matches[0].end_byte), (
+        current_scope.start_byte,
+        current_scope.end_byte,
+    )
+
+
+def _declared_once_scopes(
+    before: str, current: str, candidate: Candidate, current_scope: Node, language: str
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """The scope pairing for a local of an ANONYMOUS TS/JS function: a
+    ``describe`` or ``it`` callback, a hook's body, an IIFE.
+
+    An anonymous function has no name to pair by, but the local does. When
+    the file declares that name exactly once before the fold and exactly once
+    after, the two declarations are the same one (a fold only removes code),
+    and the functions around them are the same function. No other scope can
+    hold a binding of the name, so none can be conflated with it, which is
+    what pairing by name protects. Only a local with an inert initializer is
+    paired: a call-valued one is left as it always was in a callback. The count is of declarations
+    :func:`_variable_candidates` offers, so a same-named parameter or import
+    elsewhere is not counted; its leaves are, in whichever span holds them, as
+    references. That reads as a use and keeps the binding: a missed tidy, never
+    a deletion. The one thing it can misjudge is a customer's own unused
+    binding that shares its name with a parameter the fold's removal did not
+    touch, which is deleted like any other dead local of the same shape.
+    """
+
+    def declarations(source: str) -> list[Candidate]:
+        return [
+            c
+            for c in _variable_candidates(source, language)
+            if c.name == candidate.name and c.binder is not None
+        ]
+
+    if not is_inert(candidate, current, language):
+        # Only a local that can be deleted whole is paired this way. One whose
+        # initializer may do work (`const m = make()`) would be rewritten to a
+        # bare call, and what that does to a test body is not this pairing's to
+        # decide: it stays, as it always did in a callback.
+        return None
+    kept = declarations(current)
+    old = declarations(before)
+    if len(kept) != 1 or len(old) != 1 or kept[0].start != candidate.start:
+        return None
+    old_node = _node_at(before, language, old[0].start, old[0].end)
+    if old_node is None:
+        return None
+    old_scope = _enclosing_scope(old_node, language)
+    if old_scope is None or old_scope.type != current_scope.type:
+        return None
+    return (old_scope.start_byte, old_scope.end_byte), (
         current_scope.start_byte,
         current_scope.end_byte,
     )
@@ -5993,6 +6115,7 @@ def remove_stranded_bindings(
         and cross_file_ts.module_scope_reflection(root)
     )
     removed: list[Candidate] = []
+    facts: dict = {}
     current = after
     original = _parse(before, language)
     budget = (
@@ -6032,6 +6155,12 @@ def remove_stranded_bindings(
                 reflected
                 and candidate.kind == "variable"
                 and _declared_at_top_level(current, candidate, language)
+            ):
+                continue
+            if (
+                candidate.kind == "variable"
+                and language in _TS_MODULE_LANGUAGES
+                and _read_without_a_spelling(current, candidate, language, configured, automatic, facts)
             ):
                 continue
             if candidate.kind == "import" and (

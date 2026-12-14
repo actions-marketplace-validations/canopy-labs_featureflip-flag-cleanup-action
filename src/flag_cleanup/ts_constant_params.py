@@ -447,11 +447,13 @@ def drop_empty_object_params(
         planned = _plan_empty(function, name, allowed, scope, old_root, data, old_data)
         if planned is None:
             continue
-        planned, shared = planned
+        planned, shared, receivers = planned
         candidate = _splice(data, planned, language)
         if candidate is None:
             continue
         if shared and not _all_left_out(planned, candidate, language, path, repo_dir):
+            continue
+        if shared and receivers and not _receivers_identity_free(root, data, receivers, language, path, repo_dir):
             continue
         spans = sorted((s, e) for s, e, _ in planned)
         taken = sorted((s, e) for s, e, _ in accepted)
@@ -548,7 +550,10 @@ def _generic_element(root: Node, data: bytes, element: Node) -> bool:
     return False
 
 
-def _plan_empty(function, name, allowed, scope, old_root, data, old_data) -> tuple[list[Edit], bool] | None:
+def _plan_empty(function, name, allowed, scope, old_root, data, old_data) -> tuple[list[Edit], bool, list[Node]] | None:
+    """The edits for the helper's one parameter every call passes ``{}`` to,
+    whether a ``{}`` they write could change what a receiver sees, and the
+    parameters of local functions a read is forwarded to."""
     if any(n.type == "identifier" and n.text in (b"eval", b"arguments") for n in _walk(function)):
         return None
     parameters = function.child_by_field_name("parameters")
@@ -557,12 +562,20 @@ def _plan_empty(function, name, allowed, scope, old_root, data, old_data) -> tup
     params = _items(parameters)
     # A `this` parameter is not an argument, so it takes no index.
     positional = [p for p in params if not _is_this(p)]
-    if not positional:
-        return None
-    index = len(positional) - 1
+    for index in reversed(range(len(positional))):
+        planned = _plan_empty_at(
+            function, name, allowed, scope, old_root, data, old_data, params, positional, index
+        )
+        if planned is not None:
+            return planned
+    return None
+
+
+def _plan_empty_at(
+    function, name, allowed, scope, old_root, data, old_data, params, positional, index
+) -> tuple[list[Edit], bool, list[Node]] | None:
     parameter = positional[index]
-    if parameter != params[-1]:
-        return None
+    last = parameter == params[-1]
     pattern = parameter.child_by_field_name("pattern")
     if parameter.type != "required_parameter" or pattern is None or pattern.type != "identifier":
         return None
@@ -572,6 +585,12 @@ def _plan_empty(function, name, allowed, scope, old_root, data, old_data) -> tup
     param = _text(pattern, data)
     if sum(1 for n in binding_nodes(function) if _text(n, data) == param) != 1:
         return None
+    if _jsdoc_speaks_for_it(function, param, data):
+        return None
+    if _spelled_in_signature(function, parameter, param, data) or _type_uses_a_type_parameter(
+        function, parameter, data
+    ):
+        return None
     body = function.child_by_field_name("body")
     if body is None:
         return None
@@ -580,8 +599,23 @@ def _plan_empty(function, name, allowed, scope, old_root, data, old_data) -> tup
         return None
     shared = len(references) > 1
     root = _tree_root(scope)
+    attributes: list[Node] = []
+    forwards: list[tuple[Node, Node]] = []
     for reference in references:
         holder = reference.parent
+        ancestor = reference.parent
+        while ancestor is not None and ancestor.id != function.id:
+            # Up to the function itself: a curried `(flags) => ({ children }) => …`
+            # has the inner arrow AS its body.
+            if ancestor.type in _NESTED:
+                shared = True
+            ancestor = ancestor.parent
+        if holder is not None and holder.type == "arguments":
+            forwarded = _forwarded(reference, root, data)
+            if forwarded is None:
+                return None
+            forwards.append((reference, forwarded))
+            continue
         if (
             holder is None
             or holder.type != "jsx_expression"
@@ -590,44 +624,53 @@ def _plan_empty(function, name, allowed, scope, old_root, data, old_data) -> tup
             or holder.parent.type != "jsx_attribute"
         ):
             return None
-        ancestor = reference.parent
-        while ancestor is not None and ancestor.id != function.id:
-            # Up to the function itself: a curried `(flags) => ({ children }) => …`
-            # has the inner arrow AS its body.
-            if ancestor.type in _NESTED:
-                shared = True
-            ancestor = ancestor.parent
         element = holder.parent.parent
         if element is None or _generic_element(root, data, element):
             return None
+        attributes.append(reference)
     calls = _calls(scope, data, name, allowed)
     if not calls:
         return None
     if any(c.type == "spread_element" for a in calls for c in _items(a)):
         return None
     explicit = 0
+    names: list[str] = []
     for arguments in calls:
         items = _items(arguments)
-        if len(items) > index + 1:
+        if len(items) > index + 1 and last:
             return None
-        if len(items) == index + 1:
-            if not _empty_object(items[index]):
+        if len(items) >= index + 1:
+            if _empty_object(items[index]):
+                explicit += 1
+            elif _bound_to_empty(items[index], root, data, strict=True):
+                explicit += 1
+                names.append(_text(items[index], data))
+            else:
                 return None
-            explicit += 1
         elif default is None:
+            return None
+    if names:
+        # One object behind every use of the name, where a literal is new each
+        # time: a receiver must not be able to tell.
+        shared = True
+        if not _only_named_by(names, calls, index, parameter, root, data):
             return None
     if not _is_empty_record(parameter.child_by_field_name("type"), data):
         old = sum(
             1
             for a in _plain_calls(old_root, old_data, name)
-            if len(_items(a)) > index and _empty_object(_items(a)[index])
+            if len(_items(a)) > index
+            and (
+                _empty_object(_items(a)[index])
+                or _bound_to_empty(_items(a)[index], old_root, old_data, strict=False)
+            )
         )
         if explicit <= old:
             return None
     edits: list[Edit] = []
     for arguments in calls:
         items = _items(arguments)
-        if len(items) == index + 1:
+        if len(items) >= index + 1:
             span = _list_item_span(items[index], items, data)
             if span is None:
                 return None
@@ -636,11 +679,165 @@ def _plan_empty(function, name, allowed, scope, old_root, data, old_data) -> tup
     if span is None:
         return None
     edits.append((*span, b""))
-    edits.extend((r.start_byte, r.end_byte, b"{}") for r in references)
+    edits.extend((r.start_byte, r.end_byte, b"{}") for r in attributes)
+    receivers = []
+    for reference, (arguments, callee_parameter) in forwards:
+        items = _items(arguments)
+        span = _list_item_span(reference, items, data)
+        if span is None:
+            return None
+        edits.append((*span, b""))
+        receivers.append(callee_parameter)
     ordered = sorted(edits)
     if any(s < e for (_, e, _), (s, _, _) in zip(ordered, ordered[1:])):
         return None
-    return edits, shared
+    return edits, shared, receivers
+
+
+_JSDOC_TYPING = re.compile(r"@(?:type|template|typedef|callback|satisfies|overload)\b")
+
+
+def _jsdoc_speaks_for_it(function: Node, name: str, data: bytes) -> bool:
+    """Whether a JSDoc block right above the helper's declaration (the function,
+    or the ``const`` / ``export`` statement that holds it) types it or names
+    the parameter. In a JS file the block IS the signature's type, and a stale
+    ``@param`` would be left describing nothing: ``@type``, ``@template``,
+    ``@typedef``, ``@callback``, ``@satisfies``, ``@overload``, or the
+    parameter's name as a word anywhere in the block refuses."""
+    node = function
+    while node.parent is not None and node.parent.type in (
+        "variable_declarator", "lexical_declaration", "variable_declaration", "export_statement",
+        "parenthesized_expression", "as_expression", "satisfies_expression",
+    ):
+        node = node.parent
+    previous = node.prev_sibling
+    word = re.compile(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])")
+    while previous is not None and previous.type == "comment":
+        text = data[previous.start_byte:previous.end_byte].decode("utf-8", "replace")
+        if text.startswith("/**") and (_JSDOC_TYPING.search(text) or word.search(text)):
+            return True
+        previous = previous.prev_sibling
+    return False
+
+
+def _spelled_in_signature(function: Node, parameter: Node, name: str, data: bytes) -> bool:
+    """Whether ``name`` is spelled anywhere in the function's signature other
+    than as the parameter's own binding: a later parameter's default, type or
+    pattern, the return annotation (``asserts name``, ``name is T``), or a
+    type parameter's constraint. Deleting the parameter would orphan it."""
+    own = parameter.child_by_field_name("pattern")
+    wanted = name.encode("utf-8")
+    for field in ("parameters", "return_type", "type_parameters"):
+        part = function.child_by_field_name(field)
+        if part is None:
+            continue
+        for node in _walk(part):
+            if node.child_count == 0 and node.text == wanted and (own is None or node.id != own.id):
+                return True
+    return False
+
+
+def _type_uses_a_type_parameter(function: Node, parameter: Node, data: bytes) -> bool:
+    """Whether the removed parameter's type names a type parameter of the
+    function: the parameter then fixes what that type parameter is inferred
+    as, and the calls' other arguments would be typed differently without it."""
+    declared = function.child_by_field_name("type_parameters")
+    annotation = parameter.child_by_field_name("type")
+    if declared is None or annotation is None:
+        return False
+    names = {
+        n.child_by_field_name("name").text
+        for n in _walk(declared)
+        if n.type == "type_parameter" and n.child_by_field_name("name") is not None
+    }
+    return any(n.child_count == 0 and n.text in names for n in _walk(annotation))
+
+
+def _bound_to_empty(node: Node, root: Node, data: bytes, strict: bool) -> bool:
+    """Whether ``node`` is a name whose one binding in the file is
+    ``const NAME = {}``. ``strict`` also asks that the binding have no type
+    annotation, so nothing but ``{}`` can be read through it."""
+    if node.type != "identifier":
+        return False
+    written = _text(node, data)
+    binders = [n for n in binding_nodes(root) if _text(n, data) == written]
+    if len(binders) != 1:
+        return False
+    declarator = binders[0].parent
+    if declarator is None or declarator.type != "variable_declarator":
+        return False
+    statement = declarator.parent
+    if (
+        statement is None
+        or statement.type != "lexical_declaration"
+        or not statement.children
+        or statement.children[0].type != "const"
+        or len([c for c in statement.named_children if c.type == "variable_declarator"]) != 1
+    ):
+        return False
+    value = declarator.child_by_field_name("value")
+    if strict and declarator.child_by_field_name("type") is not None:
+        return False
+    return value is not None and _empty_object(value)
+
+
+def _only_named_by(names: list[str], calls: list[Node], index: int, parameter: Node, root: Node, data: bytes) -> bool:
+    """Whether each name is spelled only as the argument at ``index`` of these
+    calls, in the removed parameter's own type, and at its declaration: nothing
+    else can read, change or compare the object."""
+    taken = {_items(a)[index].id for a in calls if len(_items(a)) > index}
+    inside = range(parameter.start_byte, parameter.end_byte)
+    for written in set(names):
+        for node in _walk(root):
+            if node.type not in _NAMES or _text(node, data) != written:
+                continue
+            if node.id in taken or node.start_byte in inside:
+                continue
+            holder = node.parent
+            if holder is not None and holder.type == "variable_declarator" and _same_node(holder.child_by_field_name("name"), node):
+                continue
+            return False
+    return True
+
+
+def _same_node(a: Node | None, b: Node) -> bool:
+    return a is not None and a.id == b.id
+
+
+def _forwarded(reference: Node, root: Node, data: bytes) -> tuple[Node, Node] | None:
+    """The argument list and receiving parameter when ``reference`` is the last
+    argument of a plain call to a function this file declares once, whose
+    parameter there defaults to ``{}``; its reads are then judged."""
+    arguments = reference.parent
+    call = arguments.parent if arguments is not None else None
+    if call is None or call.type != "call_expression" or arguments.type != "arguments":
+        return None
+    callee = call.child_by_field_name("function")
+    items = _items(arguments)
+    if callee is None or callee.type != "identifier" or not items or items[-1].id != reference.id:
+        return None
+    if any(c.type == "spread_element" for c in items):
+        return None
+    found = [(f, a, s) for n, f, a, s in _scoped_functions(root, data) if n == _text(callee, data)]
+    if len(found) != 1:
+        return None
+    function, allowed, scope = found[0]
+    if any(n.type == "identifier" and n.text in (b"eval", b"arguments") for n in _walk(function)):
+        return None  # sees its argument list, so a shorter one is visible
+    if _calls(scope, data, _text(callee, data), allowed) is None:
+        return None
+    members = [p for p in _items(function.child_by_field_name("parameters")) if not _is_this(p)]
+    position = len(items) - 1
+    if position >= len(members):
+        return None
+    member = members[position]
+    pattern = member.child_by_field_name("pattern")
+    value = member.child_by_field_name("value")
+    if member.type != "required_parameter" or pattern is None or pattern.type != "identifier":
+        return None
+    if value is None or not _empty_object(value):
+        return None
+    return arguments, member
 
 
 #: The components outside the checkout whose handling of a prop is audited:
@@ -692,6 +889,47 @@ def _all_left_out(edits: list[Edit], candidate: str, language: str, path: str | 
             return False
         if not _identity_free(resolver, attribute, data, repo_dir, 0):
             return False
+    return True
+
+
+def _receivers_identity_free(
+    root: Node, data: bytes, receivers: list[Node], language: str, path: str | None, repo_dir: str | None
+) -> bool:
+    """Whether every local function a read is forwarded to only hands the
+    parameter on, unchanged, to an audited component or one that does the same:
+    it then builds its own ``{}`` default where it was given a shared object,
+    and nothing can tell."""
+    from flag_cleanup.ts_default_arguments import _Resolver
+
+    resolver = _Resolver(root, data, path, repo_dir, language)
+    for member in receivers:
+        function = member.parent.parent if member.parent is not None else None
+        pattern = member.child_by_field_name("pattern")
+        body = function.child_by_field_name("body") if function is not None else None
+        if function is None or pattern is None or body is None:
+            return False
+        local = _text(pattern, data)
+        if sum(1 for n in binding_nodes(function) if _text(n, data) == local) != 1:
+            return False
+        references = _references(body, data, local)
+        if not references:
+            return False
+        for reference in references:
+            node = reference
+            while node.parent is not None and node.parent.type in _TYPE_ONLY:
+                node = node.parent
+            holder = node.parent
+            if (
+                holder is None
+                or holder.type != "jsx_expression"
+                or len(holder.named_children) != 1
+                or holder.parent is None
+                or holder.parent.type != "jsx_attribute"
+            ):
+                return False
+            attribute = holder.parent
+            if not (_audited(resolver, attribute, data) or _identity_free(resolver, attribute, data, repo_dir, 0)):
+                return False
     return True
 
 

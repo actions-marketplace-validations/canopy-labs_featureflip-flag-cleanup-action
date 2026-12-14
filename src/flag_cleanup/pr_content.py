@@ -54,6 +54,7 @@ from flag_cleanup.mock_stubs import (
     EMPTIED_SUITE,
     OWN_TEST,
     SETTER_TEST,
+    SETUP_TEST,
     DEFAULT_TEST,
     DEFAULT_TEST_KEPT,
     SIBLING_TEST,
@@ -68,6 +69,7 @@ from flag_cleanup.removed_state_tests import REMOVED_STATE_MIXED_TEST, REMOVED_S
 from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.python_constant_function import COLLAPSED_FUNCTION
 from flag_cleanup.ruby_guard_methods import EMPTIED_KIND as EMPTIED_METHOD
+from flag_cleanup.python_attribute_fold import REMOVED_KIND as REMOVED_ATTRIBUTE
 from flag_cleanup.ruby_ivar_fold import KEPT_KIND as KEPT_IVAR
 from flag_cleanup.cross_file_php_features import REMOVED_FEATURE_CLASS
 from flag_cleanup.ts_readiness_gates import EDITED_COMMENT, KEPT_GUARD, NAMED_IN_COMMENT, REMOVED_GATE, REMOVED_GUARD
@@ -228,6 +230,7 @@ REPORTED_BINDING_KINDS = frozenset(
         COLLAPSED_FUNCTION,
         EMPTIED_METHOD,
         KEPT_IVAR,
+        REMOVED_ATTRIBUTE,
         "unread binding",
         "emptied override",
         "dropped default argument",
@@ -1179,6 +1182,24 @@ def _kept_ivar_lines(rows: list[tuple[str, str]]) -> list[str]:
     ]
 
 
+def _removed_attribute_lines(rows: list[tuple[str, str]]) -> list[str]:
+    """The callout naming each private Python attribute the run folded at its
+    reads and deleted, or nothing."""
+    if not rows:
+        return []
+    count = len(rows)
+    noun = "private attribute was" if count == 1 else "private attributes were"
+    return [
+        f"> **{count} {noun} removed.** The flag read it stored was replaced by the "
+        "literal at every read, and the assignment deleted: nothing else in the "
+        "repository names it. Check that nothing outside the repository reads it:",
+        ">",
+        *[f"> - {_md_code(path)}: {_md_code(text)}" for path, text in rows[:20]],
+        *([f"> - ...and {count - 20} more"] if count > 20 else []),
+        "",
+    ]
+
+
 def _kept_argument_local_lines(kept: list[tuple[str, str]]) -> list[str]:
     """The callout naming each local whose only reader was an argument this
     pull request removed with a constructor parameter, or nothing.
@@ -1815,13 +1836,15 @@ def _off_branch_test_lines(rows: list[tuple[str, str]], deleted: str) -> list[st
         return []
     count = len(rows)
     return [
-        f"> **⚠️ {count} kept test{'' if count == 1 else 's'} may still assert the {deleted} "
-        f"branch this pull request deleted.** {'It runs' if count == 1 else 'Each runs'} that "
-        "branch and its title says that is what it tests, but it was left as it is: nothing "
-        "beside it proves it fails (no test of the kept branch does the same thing up to an "
-        "opposite assertion), its title is one identifier with no spaces, whose words can as "
-        "well be a component's or a handler's name, or its file was not edited because a "
-        "comment elsewhere still names this flag. Delete or "
+        f"> **⚠️ {count} kept test{'' if count == 1 else 's'} may describe the {deleted} "
+        "branch this pull request deleted; delete by hand if so.** "
+        f"{'It runs' if count == 1 else 'Each runs'} that branch and its title says something "
+        "is off, but it was left as it is: nothing beside it proves it fails (no test of the "
+        "kept branch does the same thing up to an opposite assertion) and its title does not "
+        "name this flag in words only its key has (\"when the flag is off\" may mean another "
+        "flag, or none), its title is one identifier with no spaces, whose words can as well "
+        "be a component's or a handler's name, or its file was not edited because a comment "
+        "elsewhere still names this flag. Delete or "
         f"rewrite {'it' if count == 1 else 'each one'} "
         "that fails:",
         ">",
@@ -2714,6 +2737,7 @@ def pr_body(
         [(path, text) for path, kind, text in bindings if kind == EMPTIED_METHOD]
     )
     lines += _kept_ivar_lines([(path, text) for path, kind, text in bindings if kind == KEPT_IVAR])
+    lines += _removed_attribute_lines([(path, text) for path, kind, text in bindings if kind == REMOVED_ATTRIBUTE])
     lines += _kept_argument_local_lines(kept_argument_locals)
     lines += _unread_local_lines(unread_locals)
     lines += _declared_call_lines(declared_calls)
@@ -2898,6 +2922,7 @@ def pr_body(
         ]
     mocked_tests = [(path, text) for path, kind, text in test_doubles if kind == "test"]
     setter_tests = [(path, text) for path, kind, text in test_doubles if kind == SETTER_TEST]
+    setup_tests = [(path, text) for path, kind, text in test_doubles if kind == SETUP_TEST]
     default_tests = [(path, text) for path, kind, text in test_doubles if kind == DEFAULT_TEST]
     default_kept = [(path, text) for path, kind, text in test_doubles if kind == DEFAULT_TEST_KEPT]
     sibling_tests = [(path, text) for path, kind, text in test_doubles if kind == SIBLING_TEST]
@@ -2942,6 +2967,21 @@ def pr_body(
                 f"> - {_md_code(path)} — {_md_code(text)}"
                 for path, text in mocked_tests[:20]
             ],
+            *([f"> - ...and {count - 20} more"] if count > 20 else []),
+            "",
+        ]
+    if setup_tests:
+        count = len(setup_tests)
+        noun = "test was" if count == 1 else "tests were"
+        lines += [
+            f"> **⚠️ {count} {noun} deleted with its class's setup stub.** The class's "
+            f"setup method stubbed the flag read to return `{'false' if candidate.treatment else 'true'}` "
+            f"— the **{deleted}** branch, which this pull request deletes — and the "
+            "class holds no other test, so its one test goes with the stub, whether or "
+            "not it reaches the read (a re-stub hidden in another file's helper is not seen, so a "
+            "test that relied on one is deleted too). Check that nothing else in it was worth keeping:",
+            ">",
+            *[f"> - {_md_code(path)} — {_md_code(text)}" for path, text in setup_tests[:20]],
             *([f"> - ...and {count - 20} more"] if count > 20 else []),
             "",
         ]
@@ -3469,7 +3509,7 @@ _WRAPPER_NOTES = ("sibling", "shared", "doc-reference", "residue", "residue-kept
 _TRIVIAL_ASSERTION = "assertion"
 #: Test-double removal kinds that are not a mock line.
 _NOT_MOCK_LINES = (
-    go_store_defaults.UNSET_DEFAULT, TEST, SETTER_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, PINNED_STUB, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
+    go_store_defaults.UNSET_DEFAULT, TEST, SETTER_TEST, SETUP_TEST, DEFAULT_TEST, DEFAULT_TEST_KEPT, SIBLING_TEST, OWN_TEST, EMPTIED_SUITE, PINNED_PARAMETER, PINNED_STUB, TEST_PHASE, TEST_ROWS, REBUILT, FLAG_VALUE_ASSERTION,
     FALSE_TITLE, THEORY_FACT, COUNT_WORD, RENAMED_METHOD, RENAMED_FOR_GATE, GATE_NAMED, DUPLICATE_TEST, FOLDED_TEST,
 )
 

@@ -46,6 +46,7 @@ under Gate 1 and the same all-or-nothing rollback.
 
 from __future__ import annotations
 
+import os
 import re
 from collections import Counter
 from collections.abc import Callable
@@ -178,6 +179,18 @@ def _key_words_pattern(flag_key: str, untreated: str) -> re.Pattern[str] | None:
     return re.compile(rf"{key}(?:\W+\w+){{0,2}}?\W+{state}\b|\b{state}\W+{key}", re.IGNORECASE)
 
 
+def _dark_pattern(flag_key: str) -> re.Pattern[str]:
+    """A title saying the flag "is dark": the flag, the gate, the feature or
+    the key, then up to two words, then a verb of being and ``dark``. Only
+    a test pinning the flag to ``false`` itself is read by it (see
+    :func:`choose_tests`): "dark" alone names a theme as readily as a state."""
+    subject = rf"(?:flags?|features?|gates?|{re.escape(flag_key)})"
+    return re.compile(
+        rf"\b{subject}\b(?:\W+\w+){{0,2}}?\W+(?:is|are|stays?|remains?|goes|went|still)\W+dark\b",
+        re.IGNORECASE,
+    )
+
+
 def title_patterns(
     flag_key: str, untreated: str, generic: bool = True
 ) -> tuple[list[re.Pattern[str]], list[re.Pattern[str]]]:
@@ -306,6 +319,10 @@ def choose_tests(
         return verdict == DELETE
 
     generic = title_patterns(flag_key, untreated)
+    if untreated == "false":
+        # "While the compare flag is dark": off, said of a flag, where the
+        # test pins it off itself. Without the pin the word is too loose.
+        generic = ([*generic[0], _dark_pattern(flag_key)], generic[1])
     for pair in _walk(root):
         if not pins(pair, untreated):
             continue
@@ -399,16 +416,19 @@ def delete_tests(
 
 
 def delete_test_identities(
-    source: str, language: str, tests: list[PinnedTest], *, comments: bool | frozenset[PinnedTest] = False
+    source: str, language: str, tests: list[PinnedTest], *, comments: bool | frozenset[PinnedTest] = False,
+    stuck: list[PinnedTest] | None = None,
 ) -> tuple[str, list[PinnedTest]]:
     """As :func:`delete_tests`, with each deleted test's identity, in source
-    order. ``comments`` can also be the set of tests whose comments go."""
+    order. ``comments`` can also be the set of tests whose comments go.
+    ``stuck`` collects each test found but left in place, its statement
+    sharing a line with other code (one not found is gone already)."""
     if not tests:
         return source, []
     data = source.encode("utf-8")
     titled = _titled_tests(_parse(source, language), data)
     wanted = set(tests)
-    spans: list[tuple[int, int]] = []
+    ranges: list[tuple[int, int]] = []
     deleted: list[PinnedTest] = []
     for node, _callee, _title in titled:
         identity = _identity(node, titled)
@@ -416,14 +436,33 @@ def delete_test_identities(
             continue
         statement = node.parent
         if statement is None or statement.type != "expression_statement":
+            if stuck is not None:
+                stuck.append(identity)
             continue
         with_comments = comments if isinstance(comments, bool) else identity in comments
-        span = _own_lines(statement, data, _attached_comments(statement, data) if with_comments else None)
-        if span is None:
+        first = _attached_comments(statement, data) if with_comments else None
+        last = _trailing_comment(statement)
+        if _line_span(data, (first or statement).start_byte, last.end_byte) is None:
+            if stuck is not None:
+                stuck.append(identity)
             continue
-        spans.append(span)
+        ranges.append(((first or statement).start_byte, last.end_byte))
         deleted.append(identity)
-    for start, end in sorted(spans, reverse=True):
+    # Tests deleted side by side go as one: each alone would take the blank
+    # line between them, and the two spans would overlap.
+    merged: list[tuple[int, int]] = []
+    for begin, end in sorted(ranges):
+        if merged and (begin <= merged[-1][1] or not data[merged[-1][1] : begin].strip()):
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((begin, end))
+    spans: list[tuple[int, int]] = []
+    for span in sorted(span for span in (_line_span(data, b, e) for b, e in merged) if span is not None):
+        if spans and span[0] < spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(span[1], spans[-1][1]))
+        else:
+            spans.append(span)
+    for start, end in reversed(spans):
         data = data[:start] + data[end:]
     return data.decode("utf-8"), deleted
 
@@ -1548,10 +1587,12 @@ def _removed_state_pattern(
             rf"{key}(?:\W+\w+){{0,2}}?\W+{state}\b|\b{state}\W+{key}",
             re.IGNORECASE,
         )
-    subject = rf"(?:{_SUBJECTS}|{re.escape(flag_key)})"
+    # The key keeps its own bound here too: `\b` would let a longer key that
+    # extends it (`web-flag-permanence-v2`) stand for it.
+    subject = rf"(?:\b(?:{_SUBJECTS})\b|{key})"
     state = rf"(?:{_STATES[untreated]})"
     return re.compile(
-        rf"\b{subject}\b(?:\W+\w+){{0,2}}?\W+{state}\b|\b{state}\W+{subject}\b",
+        rf"{subject}(?:\W+\w+){{0,2}}?\W+{state}\b|\b{state}\W+{subject}",
         re.IGNORECASE,
     )
 
@@ -1565,6 +1606,20 @@ _NOT_QUALIFIERS = frozenset(
      "the", "is", "use", "show", "hide", "new", "old", "legacy", "beta", "alpha",
      "experiment", "experimental", "test", "temp", "tmp", "next", "preview", "rollout"}
 )
+
+
+def shares_a_word(word: str, others: set[str] | frozenset[str]) -> bool:
+    """Whether ``word`` may be one of ``others`` in another inflection:
+    their common beginning is three letters or more, or one is the whole of
+    the other's beginning ("release"/"releases", "child"/"children",
+    "index"/"indices"). Loose by construction: a word taken as shared only
+    moves a test from deleted to named."""
+    for other in others:
+        if other.startswith(word) or word.startswith(other):
+            return True
+        if len(os.path.commonprefix([word, other])) >= 3:
+            return True
+    return False
 
 
 def _key_words(flag_key: str) -> list[str]:
@@ -1585,10 +1640,11 @@ def _qualified_removed_state_pattern(
     the keyed pattern already takes.
     """
     words = _key_words(flag_key)
+    # "report" is `web-reports-v2`'s word as much as "reports" is.
     shared = {w for key in siblings if key != flag_key for w in _key_words(key)}
-    qualifiers = (
-        {w for w in words[1:] if len(w) > 1 and not w.isdigit()} - _NOT_QUALIFIERS - shared
-    )
+    qualifiers = {
+        w for w in words[1:] if len(w) > 1 and not w.isdigit() and not shares_a_word(w, shared)
+    } - _NOT_QUALIFIERS
     if not qualifiers:
         return None
     qualifier = "|".join(sorted(map(re.escape, qualifiers)))
@@ -1774,6 +1830,20 @@ def _attached_comments(statement: Node, data: bytes) -> Node | None:
     return first
 
 
+def _trailing_comment(statement: Node) -> Node:
+    """The last comment on the line ``statement`` ends on, after it
+    (``}); // done``), or ``statement`` when there is none: it says something
+    about that statement, and goes with it."""
+    last = statement
+    sibling = statement.next_sibling
+    while (
+        sibling is not None and sibling.type == "comment"
+        and sibling.start_point[0] == statement.end_point[0] and sibling.end_point[0] == statement.end_point[0]
+    ):
+        last, sibling = sibling, sibling.next_sibling
+    return last
+
+
 def _own_lines(statement: Node, data: bytes, first: Node | None = None) -> tuple[int, int] | None:
     """The statement's whole lines, plus the blank line deleting it would strand.
 
@@ -1783,11 +1853,15 @@ def _own_lines(statement: Node, data: bytes, first: Node | None = None) -> tuple
     so the file reads as if the test had never been there. ``first``, when
     given, is a comment above the statement the lines start at instead.
     """
-    begin = (first or statement).start_byte
+    return _line_span(data, (first or statement).start_byte, statement.end_byte)
+
+
+def _line_span(data: bytes, begin: int, finish: int) -> tuple[int, int] | None:
+    """As :func:`_own_lines`, for the code from ``begin`` to ``finish``."""
     start = data.rfind(b"\n", 0, begin) + 1
-    newline = data.find(b"\n", statement.end_byte)
+    newline = data.find(b"\n", finish)
     end = len(data) if newline == -1 else newline + 1
-    if data[start:begin].strip() or data[statement.end_byte : end].strip():
+    if data[start:begin].strip() or data[finish:end].strip():
         return None
     previous = _line_before(data, start)
     following_newline = data.find(b"\n", end)

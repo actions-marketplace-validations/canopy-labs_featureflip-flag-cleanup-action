@@ -26,7 +26,17 @@ An entry is deletable only when its object
   in the file is the declaration, a plain ``export { NAME }``, ``NAME.literal``,
   or ``NAME['literal']`` / ``NAME[CONST]``. ``CONST`` must be a top-level ``const``
   string that nothing else in the file rebinds, and no key may be an
-  ``Object.prototype`` member.
+  ``Object.prototype`` member; or
+* bound the same way in a TEST file, where a mention may also sit where the
+  first bullet accepts a literal (a call argument, a JSX expression or an array
+  element, as ``render(NAME)``), or in a type query, provided ``NAME`` is bound
+  nowhere else in the file. Writing the literal at each of those mentions is the
+  same program but for object identity, so it is the override already accepted:
+  no name is followed, and any other mention (an alias, a spread, a nested
+  value, a key read, a closure returning it) keeps the entry. So does an
+  argument of a builtin that reads the object whole (``Object.keys``,
+  ``Reflect.get``, ``JSON.stringify``, ``structuredClone``, ``Array.from``,
+  ``new Map``/``Set``).
 
 A table that is never exported is fully proven by that. An EXPORTED table also
 needs the importer proof of :mod:`flag_cleanup.ts_table_importers`, which finds
@@ -247,7 +257,12 @@ def _unexplained(checkout: _Checkout, declaring: str, binder: Node, name: str, k
     data = source.encode("utf-8")
     pattern = _word({name})
     matches = {len(source[: m.start()].encode("utf-8")) for m in pattern.finditer(source)}
-    explained = _explained(root, data, {name}, binder, keys, declaring)
+    # A test file's override bound once to a name may be handed on whole, as its
+    # literal could be: each such mention is that literal written in place.
+    handed_on = is_test_path(declaring, source) and sum(
+        1 for n in ts_syntax.all_binding_nodes(root) if _text(n) == name
+    ) == 1
+    explained = _explained(root, data, {name}, binder, keys, declaring, handed_on=handed_on)
     from flag_cleanup import ts_table_keys
 
     skipped = _specifier_ranges(root) + comment_ranges(root) + ts_table_keys.string_ranges(root)
@@ -291,8 +306,13 @@ def comment_ranges(root: Node, shift: int = 0) -> list[tuple[int, int]]:
     return [(n.start_byte + shift, n.end_byte + shift) for n in ts_syntax._walk(root) if n.type == "comment"]
 
 
-def _explained(root: Node, data: bytes, names: set[str], binder: Node | None, keys=None, path: str | None = None) -> set[int]:
-    """Start offsets (in bytes) of the mentions of ``names`` that are acceptable."""
+def _explained(
+    root: Node, data: bytes, names: set[str], binder: Node | None, keys=None, path: str | None = None, *, handed_on: bool = False
+) -> set[int]:
+    """Start offsets (in bytes) of the mentions of ``names`` that are acceptable.
+
+    ``handed_on`` also accepts a mention where a test file's literal override is
+    accepted (a call argument, a JSX expression, an array element)."""
     constants = string_constants(root)
     explained: set[int] = set()
     for node in ts_syntax._walk(root):
@@ -314,7 +334,10 @@ def _explained(root: Node, data: bytes, names: set[str], binder: Node | None, ke
         holder = outer.parent
         if holder is None:
             continue
-        if holder.type == "member_expression" and holder.child_by_field_name("object") == outer:
+        if handed_on and holder.type in ("arguments", "jsx_expression", "array"):
+            if not (holder.type == "arguments" and _whole_object_builtin(holder.parent)):
+                explained.add(node.start_byte)  # the literal itself is accepted here
+        elif holder.type == "member_expression" and holder.child_by_field_name("object") == outer:
             prop = holder.child_by_field_name("property")
             if (
                 prop is not None and prop.type == "property_identifier" and _text(prop) not in _OBJECT_MEMBERS
@@ -331,6 +354,26 @@ def _explained(root: Node, data: bytes, names: set[str], binder: Node | None, ke
                 # Another module's constant, or a parameter whose callers are proven.
                 explained.add(node.start_byte)
     return explained
+
+
+#: A call of one of these reads every key of its argument (``Object.keys``,
+#: ``Reflect.get(t, k)``, ``JSON.stringify``): a named override handed to one
+#: keeps its entry, the safe side, though its literal there would not.
+_WHOLE_OBJECT_CALL = re.compile(r"^(?:(?:globalThis|window|self|global)\s*\??\.\s*)?(?:(?:Object|Reflect|JSON)\b|structuredClone$|Array\s*\??\.\s*from$)")
+_WHOLE_OBJECT_NEW = re.compile(r"^(?:(?:globalThis|window|self|global)\s*\??\.\s*)?(?:Weak)?(?:Map|Set)$")
+
+
+def _whole_object_builtin(call: Node | None) -> bool:
+    """Whether ``call`` is a call of a builtin that reads its argument whole."""
+    if call is None:
+        return False
+    if call.type == "call_expression":
+        function = call.child_by_field_name("function")
+        return function is not None and bool(_WHOLE_OBJECT_CALL.match(_text(function)))
+    if call.type == "new_expression":
+        constructor = call.child_by_field_name("constructor")
+        return constructor is not None and bool(_WHOLE_OBJECT_NEW.match(_text(constructor)))
+    return False
 
 
 def _key_text(index: Node | None, constants: dict[str, str]) -> str | None:

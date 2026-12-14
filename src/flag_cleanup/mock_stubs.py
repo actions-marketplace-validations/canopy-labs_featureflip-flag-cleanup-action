@@ -83,7 +83,7 @@ from typing import Callable, Iterable, Mapping
 
 from tree_sitter import Node
 
-from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, go_test_phases, go_table_stubs, jvm_matchers, key_const, kotlin_sentinel, rule_synthesis, syntax, ts_syntax, ts_tests, unused
+from flag_cleanup import cs_param_pins, go_defaults, go_setters, go_table_fields, go_test_phases, go_table_stubs, jvm_matchers, jvm_setup_tests, key_const, kotlin_sentinel, rule_synthesis, syntax, ts_syntax, ts_tests, unused
 from flag_cleanup.key_const import (
     _CSHARP_FLAG_READ_CALLEES,
     _DART_FLAG_READ_CALLEES,
@@ -111,6 +111,10 @@ EMPTIED_SUITE = "emptied suite"
 #: A Go test deleted because it pinned the removed value with a test setter
 #: (:mod:`flag_cleanup.go_setters`); carries the test's name.
 SETTER_TEST = "setter test"
+#: A Java or Kotlin test deleted because its class's setup method stubbed the
+#: removed value of the read and the test may reach that read
+#: (:mod:`flag_cleanup.jvm_setup_tests`); carries the test's name.
+SETUP_TEST = "setup test"
 #: A C# test deleted because a loose double of the read answered it the
 #: removed ``false`` by default (:mod:`flag_cleanup.cs_loose_defaults`).
 DEFAULT_TEST = "default test"
@@ -2934,6 +2938,7 @@ def resolve(
             (mention, re.compile(key), cs_root) if language == "csharp" and wrapper is None else None
         ),
         pin_kept=pin_kept,
+        jvm_setup=language in ("java", "kt") and wrapper is None,
     )
 
 
@@ -3054,6 +3059,38 @@ def _class_named_elsewhere(repo_dir: str, name: str, path: str, span: tuple[int,
     return False
 
 
+def _setup_plans(
+    statements: list[Node],
+    profile: _Profile,
+    data: bytes,
+    patterns: list[tuple[str, re.Pattern[str]]],
+    treatment: bool,
+    checkout: tuple[str, str] | None,
+    language: str,
+) -> dict[int, "jvm_setup_tests.Plan"]:
+    """:func:`jvm_setup_tests.plan` for this file's statements."""
+    if checkout is None:
+        return {}
+
+    def kind_of(statement: Node) -> tuple[str | None, str | None]:
+        kind, value, _ = _recognise(_text(statement, data), patterns)
+        return kind, value
+
+    return jvm_setup_tests.plan(
+        data=data,
+        statements=statements,
+        kind_of=kind_of,
+        removed=lambda value: (value == "true") != treatment,
+        enclosing_test=lambda statement: _enclosing_test(statement, profile, data)[0],
+        test_name=lambda method: _any_test_name(method, data, language, profile),
+        markers=lambda node: _jvm_markers(node, data),
+        checkout=checkout,
+        named_elsewhere=lambda name, span: _class_named_elsewhere(checkout[0], name, checkout[1], span),
+        stub=STUB,
+        verification=VERIFICATION,
+    )
+
+
 def _nested_setups(
     statements: list[Node],
     profile: _Profile,
@@ -3134,6 +3171,7 @@ def _apply(
     admits: Callable[[str], bool] | None = None,
     class_pins: tuple[re.Pattern[str], re.Pattern[str], tuple[str, str] | None] | None = None,
     pin_kept: bool = False,
+    jvm_setup: bool = False,
 ) -> tuple[str, list[Removal]]:
     """Decide each test or statement from its stubs and delete what goes, with
     the ``extra`` spans another recogniser already decided. ``siblings``,
@@ -3225,8 +3263,15 @@ def _apply(
         if language in ("java", "kt") and wrapper is None
         else {}
     )
+    setup_plan = (
+        _setup_plans(statements, profile, data, patterns, treatment, checkout, language)
+        if jvm_setup and language in ("java", "kt") and wrapper is None
+        else {}
+    )
+    for statement in nested:
+        setup_plan.pop(statement, None)
     for statement in statements:
-        if statement.id in containers:
+        if statement.id in containers or statement.id in setup_plan:
             continue
         test, name = nested.get(statement.id) or _enclosing_test(statement, profile, data)
         if test is None and language == "csharp" and wrapper is None:
@@ -3508,6 +3553,14 @@ def _apply(
             if pin.method_start in refused:
                 unit.unprovable = True
         live = [entry for entry in live if entry[1].method_start not in refused]
+
+    if setup_plan:
+        by_id = {statement.id: statement for statement in statements}
+        for statement_id, found in setup_plan.items():
+            lines.append((by_id[statement_id], STUB))
+            for test_node, test_title in found.tests:
+                if all(test_node.id != other.id for other, _, _ in tests):
+                    tests.append((test_node, test_title, SETUP_TEST))
 
     # A test inside another deleted test (a `t.Run` subtest of a deleted
     # `TestX`) goes with its parent. As a span of its own it would overlap the
@@ -4585,6 +4638,9 @@ def undecided(
     key_names: Iterable[str] = (),
     treatment: bool | None = None,
     folded_callees: Iterable[str] = (),
+    *,
+    repo_dir: str | None = None,
+    originals: Mapping[str, str] | None = None,
 ) -> str | None:
     """A Java or Kotlin mocking statement of the flag's read still in ``source``
     after the run, collapsed to one line, or ``None``.
@@ -4606,7 +4662,10 @@ def undecided(
     which pins every key, this one included, to the removed branch, through a
     callee whose calls the run removed (``folded_callees``). One
     answering the kept literal still runs the branch that stays; it is only
-    reported (:mod:`flag_cleanup.wildcard_stubs`).
+    reported (:mod:`flag_cleanup.wildcard_stubs`). Given ``repo_dir``, a Kotlin
+    MockK one whose mock provably reaches no read of this flag, in the files
+    as ``originals`` holds them before the run, stays as it is written
+    (:mod:`flag_cleanup.jvm_mock_consumers`).
     An ``eq`` counts only when it is the library's (:mod:`jvm_matchers`): a
     stub beside the repository's own ``eq`` may name another key, and stays,
     reported, as the pass leaves it.
@@ -4654,6 +4713,13 @@ def undecided(
             and all(_ANY_ARGUMENT.fullmatch(a) for a in arguments)
             for call in calls
         ):
+            if language == "kt" and repo_dir is not None:
+                from flag_cleanup import jvm_mock_consumers
+
+                if jvm_mock_consumers.stub_is_unconsumed(
+                    statement, data, source, repo_dir, flag_key, frozenset(read_names), originals or {}
+                ):
+                    continue
             return " ".join(text.split())
     return None
 

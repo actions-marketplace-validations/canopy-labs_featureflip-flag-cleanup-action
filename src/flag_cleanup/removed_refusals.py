@@ -47,6 +47,13 @@ _LITERAL = re.compile(
 _CODE = re.compile(r"^[A-Z][A-Z0-9_]{2,}:\s*")
 #: A placeholder inside a message: ``{name}``, ``${name}``, ``%s``, ``%d``.
 _PLACEHOLDER = re.compile(r"\$?\{[^{}]*\}|%[-+# 0-9.]*[sdvqfx]")
+#: A markup attribute whose value is styling, a path or never
+#: text anyone reads: a loading wrapper's ``className="flex min-h-[50vh]
+#: items-center"`` sits after a ``return (`` and is no more a refusal than the
+#: element around it.
+_PRESENTATIONAL_ATTRIBUTE = re.compile(
+    r"(?:^|[\s<(,{])(?:className|class|style|href|src|srcSet|d|viewBox|points)=$"
+)
 #: How many statements back from the string the refusing keyword may stand.
 _CONTEXT_LINES = 6
 _MIN_CHARS = 15
@@ -86,6 +93,8 @@ def removed_messages(diff: str) -> tuple[str, ...]:
             context = "\n".join(run[max(0, index - _CONTEXT_LINES) : index + 1])
             for match in _LITERAL.finditer(line):
                 if _REFUSES.search(context) is None or _logs(run, index):
+                    continue
+                if _PRESENTATIONAL_ATTRIBUTE.search(line[: match.start()]):
                     continue
                 if _concatenated(line, match, run[:index]):
                     continue
