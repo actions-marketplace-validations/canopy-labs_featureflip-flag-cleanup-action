@@ -52,8 +52,10 @@ Then:
 * **no proof, title about THIS flag being off, and an assertion**: deleted
   too. What the title says is off must be this flag and nothing else: the
   key, all its words, or a run of them holding a word no other key has
-  (:func:`_names_this_flag_off`); a bare "the flag" or "its gate" is named
-  instead, for a person to judge. A test whose every assertion
+  (:func:`_names_this_flag_off`). A bare "the flag" or "its gate", or a
+  key word another key the file names has too, deletes it when its group
+  sets this flag alone, and the pull request lists it apart for a person to
+  check (:func:`_loosely_names_this_flag_off`). A test whose every assertion
   the kept-branch tests make the same way passes once the removal lands and
   is left; an identifier title deletes only beside evidence. See
   :func:`_removed_only`.
@@ -203,7 +205,23 @@ class SwitchedTest:
     ordinal: int
 
 
-Decision = PinnedTest | TrimmedTest | UndecidedTest | StrippedTest | ReportedTest | SwitchedTest
+@dataclass(frozen=True)
+class TitleOnlyTest:
+    """A test deleted on its title alone: it runs the removed branch, asserts
+    something the kept-branch tests do not, its group sets this flag and no
+    other, and its title says a flag is off without naming which one ("when
+    the flag is off") or by a word another key has too
+    (:func:`_loosely_names_this_flag_off`). The title may mean another flag,
+    so the pull request lists it apart for a person to check."""
+
+    callee: str
+    title: str
+    ordinal: int
+
+
+Decision = (
+    PinnedTest | TrimmedTest | UndecidedTest | StrippedTest | ReportedTest | SwitchedTest | TitleOnlyTest
+)
 
 #: Why a test was left undecided, worded for the pull request's reader.
 UNCORROBORATED = (
@@ -239,6 +257,15 @@ SWITCHED_SUFFIX = " (it switches the flag mid-test, a change that no longer exis
 
 #: :func:`_contrast`'s decision for a :class:`SwitchedTest`.
 SWITCHED = object()
+
+#: The suffix of a test deleted on its title alone (:class:`TitleOnlyTest`).
+TITLE_ONLY_SUFFIX = (
+    " (deleted on its title alone, which says a flag is off but not in words only this flag's "
+    "key has: check it tested this flag)"
+)
+
+#: :func:`_contrast`'s decision for a :class:`TitleOnlyTest`.
+TITLE_ONLY = object()
 
 #: :func:`_removed_only`'s answer when it decides nothing.
 _UNDECIDED = object()
@@ -304,6 +331,8 @@ def decide(
             decisions.append(identity)
         elif decision is SWITCHED:
             decisions.append(SwitchedTest(identity.callee, identity.title, identity.ordinal))
+        elif decision is TITLE_ONLY:
+            decisions.append(TitleOnlyTest(identity.callee, identity.title, identity.ordinal))
         elif decision is UNPROVEN:
             decisions.append(ReportedTest(identity.callee, identity.title, identity.ordinal))
         elif isinstance(decision, str):
@@ -385,6 +414,7 @@ def apply(
     original = source
     whole = [d for d in decisions if isinstance(d, PinnedTest)]
     switched = {PinnedTest(d.callee, d.title, d.ordinal) for d in decisions if isinstance(d, SwitchedTest)}
+    title_only = {PinnedTest(d.callee, d.title, d.ordinal) for d in decisions if isinstance(d, TitleOnlyTest)}
     reasons = [f"{d.title!r}: {d.reason}" for d in decisions if isinstance(d, UndecidedTest)]
     trims = [d for d in decisions if isinstance(d, TrimmedTest)]
     trimmed: list[str] = []
@@ -397,7 +427,7 @@ def apply(
     twins = {PinnedTest(d.callee, d.title, d.ordinal): sibling for d, sibling in deletions}
     stuck: list[PinnedTest] = []
     source, deleted = ts_tests.delete_test_identities(
-        source, language, [*whole, *switched, *twins], comments=frozenset(twins), stuck=stuck
+        source, language, [*whole, *switched, *title_only, *twins], comments=frozenset(twins), stuck=stuck
     )
     if deleted or trimmed:
         source = _drop_stranded_helpers(original, source, language)
@@ -405,8 +435,9 @@ def apply(
     # be cut out of it, and left silently it would fail. One not found at all
     # was deleted already, by the rules or another pass.
     reasons += [f"{d.title!r}: {NOT_DELETED}" for d in stuck if d not in twins]
-    titles = [d.title for d in deleted if d not in twins and d not in switched] + trimmed
+    titles = [d.title for d in deleted if d not in twins and d not in switched and d not in title_only] + trimmed
     titles += [d.title + SWITCHED_SUFFIX for d in deleted if d in switched]
+    titles += [d.title + TITLE_ONLY_SUFFIX for d in deleted if d in title_only]
     titles += [d.title + DUPLICATE.format(sibling=twins[d]) for d in deleted if d in twins]
     return source, titles, reasons
 
@@ -559,7 +590,7 @@ def _twins(
         return (d.callee, d.title, d.ordinal)
 
     removed = {key(d) for d in stripped if d.removed}
-    whole = {key(d) for d in decisions if isinstance(d, (PinnedTest, SwitchedTest))}
+    whole = {key(d) for d in decisions if isinstance(d, (PinnedTest, SwitchedTest, TitleOnlyTest))}
     gone = [n for n, _c, _t in titled if key(identity[n.id]) in whole]
     leaves = [
         (node, callee, title) for node, callee, title in titled
@@ -852,7 +883,8 @@ def _contrast(root, data, language, flag_key, untreated, default, titled):
 
 def _removed_only(node, title, verdict, about, removed, proven, evident, kept, group, root, context, clean):
     """The decision for a test every part of which runs the removed branch:
-    ``None`` deletes it, :data:`UNPROVEN` names it, a string refuses with
+    ``None`` deletes it, :data:`TITLE_ONLY` deletes it and lists it apart,
+    :data:`UNPROVEN` names it, a string refuses with
     that reason, :data:`_UNDECIDED` decides nothing.
 
     A pair proves the test fails, and a title saying the flag is off
@@ -863,10 +895,12 @@ def _removed_only(node, title, verdict, about, removed, proven, evident, kept, g
     its group make the same way passes once the removal lands, and is left;
     and a title written as one identifier deletes only beside evidence (an
     opposed query), its words being just as likely a component's name. A
-    title about the flag being off in a group setting only this flag, but
-    whose subject is not this flag's key or words only it has ("when the
-    flag is off"), is named, evidence or not, and in a file whose module
-    mock returns a literal too (:func:`_flag_is_the_subject`).
+    title saying "the flag is off", or a key word another key has, in a
+    group setting only this flag, deletes it as :data:`TITLE_ONLY`
+    (:func:`_loosely_names_this_flag_off`). One left over whose subject is
+    still a flag (another key's word stands where it can reach) is named,
+    evidence or not, and in a file whose module mock returns a literal too
+    (:func:`_flag_is_the_subject`).
     """
     data = context.data
     says_off = verdict is not None or about
@@ -879,6 +913,16 @@ def _removed_only(node, title, verdict, about, removed, proven, evident, kept, g
     if asserts and _names_this_flag_off(title, group, root, context) and not _agrees(removed, kept, data):
         if not identifier or evident:
             return None
+    # A bare "the flag is off", or a key word another key has too, in a group
+    # setting this flag alone: deleted, and listed apart for a person to check
+    # that it was this flag's test.
+    if (
+        asserts
+        and (not identifier or evident)
+        and _loosely_names_this_flag_off(title, group, root, context)
+        and not _agrees(removed, kept, data)
+    ):
+        return TITLE_ONLY
     # Its title says a flag is off, and its group sets this flag alone, but
     # not in words only this flag's key has: named, for a person to judge,
     # evidence or not, and in a file whose module mock returns a literal too.
@@ -1463,8 +1507,8 @@ def _names_this_flag_off(title: str, group: Node, root: Node, context: _Context)
     noun (``when the permanence gate is off``). Only verbs of being may
     stand between the subject and the state. A bare "the flag", "its gate" or "the
     feature" never is: it can be another flag's, or no flag at all ("renders
-    nothing when the gate is disabled"), and such a test is named for a
-    person to judge.
+    nothing when the gate is disabled"); :func:`_loosely_names_this_flag_off`
+    decides such a title.
     """
     if ts_tests.hedged(title):
         return False
@@ -1513,6 +1557,201 @@ def _names_this_flag_off(title: str, group: Node, root: Node, context: _Context)
         rf"{_KEY_START}(?:{run})[\s_-]+{_FLAG_NOUNS}{_KEY_END}{_BEING}{state}", re.IGNORECASE
     )
     return any(pattern.search(text) for text in texts)
+
+
+def _loosely_names_this_flag_off(title: str, group: Node, root: Node, context: _Context) -> bool:
+    """Whether ``title`` says a flag is off in words that may be this flag's
+    but are not only its key's, in a group that sets this flag and no other
+    (:func:`_keys_set_directly`), for a test deleted on its title alone and
+    listed apart (:class:`TitleOnlyTest`).
+
+    The subject is one of:
+
+    * a run of the key's words holding one no other key THIS FILE names has
+      (``when analytics is off``), a flag noun after it or not, when the file
+      has no computed key (``{ [FLAG]: true }`` names a key it does not
+      spell);
+    * a bare ``the flag`` / ``the gate`` / ``the feature`` / ``the feature
+      flag`` / ``its flag`` (or the noun alone after a conjunction, ``when
+      flag off``) with no word between the article and the noun, and no word
+      of another key's (but a generic one or one this key has too) where
+      the subject can reach it: anywhere in the title for ``its``/``this``/
+      ``that flag``, which point back past a comma ("hides the beta banner,
+      when its flag is off" is about the banner's flag); in the clause saying
+      it is off for ``the flag``.
+
+    A UI noun ("the archive toggle off") is never the subject, nor a
+    qualified one ("the beta flag"). Between the subject and the state only
+    verbs of being may stand.
+    """
+    if ts_tests.hedged(title):
+        return False
+    flag_key = context.flag_key
+    if _keys_set_directly(group, root, context) != {flag_key} or _sets_an_unread_key(group, root, context):
+        return False
+    state = rf"[\s_-]+(?:{ts_tests._STATES[context.untreated]})\b"
+    words = ts_tests._key_words(flag_key)
+    siblings = [key for key in context.default.siblings if key != flag_key]
+    texts = {title, ts_tests.as_prose(title)}
+    source = context.data.decode("utf-8")
+    named = [key for key in siblings if re.search(rf"{_KEY_START}{re.escape(key)}{_KEY_END}", source)]
+    # Each other key's words but generic ones: a title holding all of them
+    # names that key.
+    spelled_out = [
+        words_of for key in siblings
+        if (words_of := {w for w in ts_tests._key_words(key) if len(w) > 1 and not w.isdigit()}
+            - _GENERIC_KEY_WORDS)
+    ]
+    if words and not _computed_key(root, context.data):
+        taken = {w for key in named for w in ts_tests._key_words(key)}
+        distinctive = {
+            w for w in words[1:] if len(w) > 1 and not w.isdigit() and not ts_tests.shares_a_word(w, taken)
+        } - ts_tests._NOT_QUALIFIERS
+        runs = {
+            r"[\s_-]+".join(map(re.escape, words[i:j]))
+            for i in range(len(words)) for j in range(i + 1, len(words) + 1)
+            if distinctive & set(words[i:j])
+        }
+        if runs:
+            run = "|".join(sorted(runs, key=len, reverse=True))
+            pattern = re.compile(
+                rf"{_KEY_START}(?:{run})(?:[\s_-]+{_FLAG_NOUNS})?{_KEY_END}{_BEING}{state}", re.IGNORECASE
+            )
+            # A run holding another key's every word is that key spelled out
+            # ("the audit log flag" beside `web-audit-log`), whatever the file
+            # names.
+            for text in texts:
+                for match in pattern.finditer(text):
+                    said = {w.lower() for w in re.findall(r"[A-Za-z0-9]+", match.group(0))}
+                    if not any(other <= said for other in spelled_out):
+                        return True
+    bare = re.compile(rf"{_BARE_LEADS}{_BARE_NOUNS}\b{_BEING}{state}", re.IGNORECASE)
+    # "Its", "this" and "that" point back to whatever the title named, past a
+    # comma or an "and" as readily, so the whole title is read; "the flag" is
+    # its own clause's subject.
+    scopes = [
+        text if _POINTS_BACK.match(match.group(0)) else _clause(text, match)
+        for text in texts for match in bare.finditer(text)
+    ]
+    if not scopes:
+        return False
+    # A scope holding another key's every word is about that key, though this
+    # key has those words too ("hides the audit log when its flag is off"
+    # beside `web-audit-log`, for `web-audit-log-export`).
+    if any(
+        other <= {w.lower() for w in re.findall(r"[A-Za-z0-9]+", scope)}
+        for scope in scopes for other in spelled_out
+    ):
+        return False
+    # Every word of every other key counts, its first one too, in a plural or
+    # other ending ("banners" for `web-beta-banner`), except a generic one and
+    # one this key has as well.
+    others = {
+        w for key in siblings for w in ts_tests._key_words(key) if len(w) > 1 and not w.isdigit()
+    } - _GENERIC_KEY_WORDS - set(words)
+    return not any(
+        _inflects(said.lower(), other)
+        for scope in scopes for said in re.findall(r"[A-Za-z0-9]+", scope) for other in others
+    )
+
+
+def _inflects(word: str, other: str) -> bool:
+    """Whether ``word`` is ``other`` or ``other`` with an ending
+    ("banners", "checklists", "navs"); a word of four letters or more may
+    also be ``other``'s beginning."""
+    if word == other or (len(other) >= 4 and word.startswith(other)) or (len(word) >= 4 and other.startswith(word)):
+        return True
+    # A short word takes only a plural ("navs", "faqs", "boxes").
+    return word in (other + "s", other + "es")
+
+
+def _sets_an_unread_key(group: Node, root: Node, context: _Context) -> bool:
+    """Whether the code of ``group``, or a same-file helper it calls, may set
+    a flag whose key this cannot read: a computed key (``{ [AUDIT_LOG_FLAG]:
+    true }``), or a call handing a name or member and then a boolean
+    (``setFlag(AUDIT_LOG_FLAG, true)``). A name the file declares holding
+    this flag's key is read. :func:`_keys_set_directly` sees literal keys
+    only, so a group setting another flag through a constant would pass for
+    one setting this flag alone."""
+    data = context.data
+    own = _names_holding(root, data, context.flag_key)
+
+    def unread(node: Node) -> bool:
+        if node.type == "computed_property_name":
+            inner = node.named_children
+            return not (
+                len(inner) == 1
+                and (inner[0].type == "string" or (inner[0].type == "identifier" and _text(inner[0], data) in own))
+            )
+        if node.type == "arguments":
+            args = node.named_children
+            return any(
+                a.type in ("identifier", "member_expression")
+                and b.type in ("true", "false")
+                and _text(a, data) not in own
+                for a, b in zip(args, args[1:])
+            )
+        return False
+
+    calls = [n for n in _walk(group) if n.type == "call_expression"]
+    nodes = list(_walk(group))
+    for helper in _helper_closure(calls, context.file, set()) or []:
+        nodes.extend(_walk(helper))
+    return any(unread(node) for node in nodes)
+
+
+def _names_holding(root: Node, data: bytes, flag_key: str) -> set[str]:
+    """The names the file declares holding ``flag_key`` as a plain string
+    (``const FLAG = 'web-flag-triggers'``)."""
+    names: set[str] = set()
+    for node in _walk(root):
+        if node.type == "variable_declarator":
+            name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+            if name is not None and value is not None and name.type == "identifier" and value.type == "string":
+                fragments = value.named_children
+                if len(fragments) == 1 and _text(fragments[0], data) == flag_key:
+                    names.add(_text(name, data))
+    return names
+
+
+#: What a bare noun may follow when no article does: a title's start, a
+#: conjunction or preposition, or punctuation ("… when flag off").
+_BARE_LEADS = (
+    r"(?:\b(?:the|its|this|that)[\s_]+"
+    r"|(?:^|\b(?:when|while|whilst|if|with|without|once|until|unless|and|but|as|because|for)[\s_]+|[,(;:]\s*))"
+)
+
+#: A bare subject that points back to something the title named.
+_POINTS_BACK = re.compile(r"(?:its|this|that)\b", re.IGNORECASE)
+
+#: Words of a key that name no flag in particular: a namespace, a subject or
+#: a state. Every other word of every other key may be what a bare subject is.
+_GENERIC_KEY_WORDS = frozenset(
+    {"web", "app", "flag", "flags", "feature", "features", "toggle", "toggles", "gate", "gates",
+     "enable", "enabled", "disable", "disabled", "on", "off", "is", "the", "true", "false"}
+)
+
+#: What ends a title's clause.
+_CLAUSE_BREAK = re.compile(r"[,;]|\s(?:and|but)\s", re.IGNORECASE)
+
+
+def _clause(text: str, match: re.Match[str]) -> str:
+    """The clause of ``text`` holding ``match``: from the break before it to
+    the break after it (:data:`_CLAUSE_BREAK`)."""
+    start = max((m.end() for m in _CLAUSE_BREAK.finditer(text, 0, match.start())), default=0)
+    after = _CLAUSE_BREAK.search(text, match.end())
+    return text[start : after.start() if after else len(text)]
+
+
+def _computed_key(root: Node, data: bytes) -> bool:
+    """Whether an object, pattern or member of the file has a computed key
+    that is not a plain string (``[FLAG]``, ``["web-" + "x"]``)."""
+    for node in _walk(root):
+        if node.type == "computed_property_name":
+            inner = node.named_children
+            if not (len(inner) == 1 and inner[0].type == "string"):
+                return True
+    return False
 
 
 #: What may sit between the key's words and the state.

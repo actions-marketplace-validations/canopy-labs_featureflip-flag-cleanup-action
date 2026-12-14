@@ -6845,16 +6845,34 @@ element is there. What happens next:
   "toggle" or "gate" ("when the permanence gate is off"). Alone, such a
   word may be a permission or a plan's ("when export is disabled for
   viewers"). Between that subject and the state only a flag noun and "is",
-  "stays", "remains" and the like may stand. A bare
-  "the flag", "its gate" or "the feature" never counts: it may be another
-  flag ("hides the Copilot panel when its flag is off"), or no flag at all
-  ("renders nothing when the gate is disabled", "shows the upgrade prompt
-  when the feature is disabled"). Nor does a word another flag's key has
-  too, whatever the test file names, or a switch on the page ("the archive
-  toggle off"). Such a test, when its `describe` sets this flag and no
-  other, is named under "kept tests may describe the off branch" (see
-  below): it may describe the removed branch, so delete it by hand if so.
-  Two exceptions: a test whose every assertion is one
+  "stays", "remains" and the like may stand. A switch on the page ("the
+  archive toggle off") or a qualified flag ("the beta flag is off") never
+  counts.
+* **Not proven, and its title says a flag is off without saying which**:
+  a bare "the flag", "the gate", "the feature", "the feature flag", "its
+  flag", "this flag" or "that flag", nothing between the article and the
+  noun, or a run of the key's words that another flag's key has too but no
+  other flag the test file names does ("when analytics is off", in a file
+  with no computed key such as `{ [AUDIT_LOG_FLAG]: true }`). When the
+  test's own `describe` sets this flag and no other (directly or through a
+  helper of the same file it calls), and nothing in it sets a flag through
+  a name (`{ [AUDIT_LOG_FLAG]: true }`, `setFlag(AUDIT_LOG_FLAG, true)`)
+  other than one the file declares holding this flag's key, it asserts
+  something, and no word of
+  another flag's key (its first word included, in a plural or other
+  ending, leaving out generic ones like "web" or "enabled" and ones this
+  flag's key has too) is in reach of the subject, it's deleted, and listed
+  apart as "deleted on its title alone" for you to check. In reach means
+  the whole title for "its", "this" or "that", which point back past a
+  comma as readily, and the clause saying it is off (up to a comma, `;`,
+  "and" or "but") for "the"; a title holding every word of another flag's
+  key is that flag's wherever they stand ("hides the tab when the audit
+  log flag is off" beside `web-audit-log`). Such a title may still mean
+  another flag ("hides the Copilot panel when its flag is off") or no flag
+  at all ("renders nothing when the gate is disabled"): deleting that test
+  costs one that still passed, never a failing build, and the listing is
+  there so you can restore it.
+* **In both cases above**, two exceptions: a test whose every assertion is one
   the kept-branch tests beside it make the same way passes once the removal
   lands, and stays; and a title written as one identifier deletes only when
   an assertion of the test is one the kept-branch tests make the other way,
@@ -6925,9 +6943,10 @@ element is there. What happens next:
 * **Named, and left as it is**, listed under "kept tests may describe the
   off branch; delete by hand if so" for you to check: a test whose title
   says this flag is off but that asserts nothing; a test whose title says a
-  flag is off but not in words only this flag's key has, in a `describe`
-  that sets this flag and no other ("when the flag is off"), even when an
-  assertion of it opposes the kept branch; and a test that runs the removed
+  flag is off, in a `describe` that sets this flag and no other, when a
+  word of another flag's key is in reach of what is off ("hides the beta
+  banner when its flag is off"), even when an assertion of it opposes the
+  kept branch; and a test that runs the removed
   branch under a title with no spaces (see above) when no assertion of it
   opposes the kept branch. A `beforeEach` or `beforeAll` that sets the flag, itself or through
   a helper of the same file it calls, leaves the tests of its scope alone.

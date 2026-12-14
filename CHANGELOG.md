@@ -8,6 +8,20 @@ has no section here is refused before anything is built. Changes that have not
 been released yet are kept as separate notes and gathered into the version's
 section when it is released.
 
+## 2.28.0
+
+### Changed
+
+- TypeScript and JavaScript: a test whose title says a flag is off without
+  saying which ("hides the tab when the flag is off", "when its gate is
+  disabled"), or by a word of the key that another flag's key has too but no
+  flag the test file names does ("when analytics is off"), is deleted again
+  when its `describe` sets this flag and no other, it asserts something, and
+  no word of another flag's key is in reach of what is off. It used to be
+  left in place, failing, for you to delete by hand. The pull request lists
+  each such test apart, as "deleted on its title alone", because the title
+  may mean another flag or none: restore any that was not about this flag.
+
 ## 2.27.0
 
 ### Changed
