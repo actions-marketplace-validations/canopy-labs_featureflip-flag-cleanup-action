@@ -940,11 +940,18 @@ class LeadingComment:
     #: their block followed. Nothing else is below it to describe, and it
     #: documents no declaration that stays.
     isolated: bool = False
+    #: TypeScript family: whether the comment sat directly above what went
+    #: and names nothing that is left (see :func:`leading_comments`). Its
+    #: position made it about the deleted code, whatever it says.
+    attached: bool = False
+    #: TypeScript family: the comment's first row (0-based) in ``before``,
+    #: which identifies it across rewrites of ``after``; ``-1`` elsewhere.
+    origin: int = -1
 
     @property
     def goes(self) -> bool:
         """Whether the comment is deleted with what it sat above."""
-        return (self.describes_state or self.own or self.isolated) and not self.fills_block
+        return (self.describes_state or self.own or self.isolated or self.attached) and not self.fills_block
 
 
 #: A comment that instructs a tool rather than describing code: never the
@@ -1086,6 +1093,16 @@ def leading_comments(
     deleted lines are followed by a blank line, a closer, the end of the
     file or the next entry's own comment. Followed by another entry, the
     comment may be about both, and is reported rather than deleted.
+
+    The TypeScript family goes further: position decides. A comment directly
+    above statements or an entry the run deleted whole is about them, whatever
+    it says and whatever follows, so it goes with them
+    (:attr:`LeadingComment.attached`). It stays, reported, only when it names
+    something that is left: an identifier still declared in the file, or one
+    of the statement or entry now below it (see :func:`_names_what_is_left`).
+    A key in the text is not an identifier. Still never taken: a tool
+    directive, the file's first line (a licence header) and a doc comment
+    that now documents a declaration that stays.
     """
     if before == after:
         return []
@@ -1117,8 +1134,27 @@ def leading_comments(
             by_last[last] = (group, first)
     comment_rows = {first for _group, first in by_last.values()}
     found: list[LeadingComment] = []
+    ts = grammar in _TS_FAMILY
+    declared_after: frozenset[str] | None = None
+    after_names: frozenset[str] | None = None
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag != "delete" or j1 != j2 or i1 == 0 or j1 == 0:
+        rewritten = False
+        if ts and tag == "replace" and i1 > 0 and j1 > 0:
+            if i1 - 1 not in by_last:
+                continue  # no comment group directly above: nothing to take
+            # The statement below the deleted ones was rewritten too (an `if`
+            # on the binding unwrapped, a read replaced by its value), so the
+            # lines do not match one for one. Take the statements at the top
+            # of the replaced rows that are provably gone, by the tree.
+            if after_names is None:
+                after_names = frozenset(
+                    t.decode("utf-8", "replace") for kind, t in _code_tokens(after_root) if "identifier" in kind
+                )
+            end = _gone_prefix(old_root, old, old_starts, old_row_of, i1, i2, read, bound, after_names)
+            if end is None:
+                continue
+            i2, rewritten = end, True
+        elif tag != "delete" or j1 != j2 or i1 == 0 or j1 == 0:
             continue
         # Only the paragraph directly below the comment: a deletion that runs
         # on past a blank line (a binding and the guard the fold removed)
@@ -1129,29 +1165,56 @@ def leading_comments(
         following = old_lines[i2].lstrip().encode("utf-8") if i2 < len(old_lines) else b""
         closed = not following or _closes(following) or (grammar == "python" and _dedents(old_lines[i2], old_lines[i1]))
         entry = _normalised("\n".join(old_lines[i1:i2])) in own_entries
+        if ts:
+            attached = _attached_comment(
+                old, old_root, old_starts, old_ends, old_lines, new_lines, by_last, i1, i2, j1,
+                entry=entry, read=read, bound=bound,
+            )
+            if attached is None:
+                continue
+            if rewritten and attached[0][-1].next_named_sibling != _statement_at(old_root, old, old_starts, i1):
+                continue  # not the comment of the statement that went
+            if declared_after is None:
+                declared_after = frozenset(_declared_in(after_root))
+            group, first, top, texts, joined, own, licence = attached
+            if (
+                not own
+                and any(t.encode("utf-8").startswith(_DOC_MARKERS) for t in texts)
+                and _documents_declaration(after_root, data, starts, ends, j1 - 1)
+            ):
+                # A doc comment that now documents a declaration that stays.
+                continue
+            # Kept, and reported, when it names something that is left.
+            # The identifiers of the code now below it, read off ``after``: a
+            # name the run deleted there no longer counts.
+            following_names = frozenset() if closed else _following_names(after_root, data, starts, j1)
+            names_left = licence or _names_what_is_left(joined, declared_after, following_names)
+            found.append(
+                LeadingComment(
+                    Removal(starts[top], ends[j1 - 1], top + 1, tuple(range(top, j1)), " ".join(texts)),
+                    frozenset(range(top + 1, j1 + 1)),
+                    texts[0],
+                    closed and not entry and bool(FLAG_STATE.search(joined)) and not names_left,
+                    own and not names_left,
+                    _fills_block(data, starts, ends, top, j1 - 1, grammar, group[0].parent.type if group[0].parent else ""),
+                    attached=not names_left,
+                    origin=first,
+                )
+            )
+            continue
         if entry:
             shared = not closed and i2 not in comment_rows
             own = not shared
-            entry_about = None
-            if shared:
-                entry_about = _entry_comment_about(old_lines, i1, i2, flag_key) if grammar in _TS_FAMILY else None
         else:
+            if not closed:
+                # Another statement follows with no break, so the comment may
+                # describe it too.
+                continue
             covered = _whole_statements(old_root, old, old_starts, i1, i2)
             if covered is None:
                 continue
             shared = False
             own = all(_own_statement(c, old, read, bound) for c in covered)
-            if not closed:
-                # Another statement follows with no break, so the comment may
-                # describe it too. It is the deleted statement's own only when
-                # it is about what that statement said and nothing of what
-                # follows (see :func:`_about_the_deleted`).
-                if not own or grammar not in _TS_FAMILY:
-                    continue
-                following_node = _statement_at(old_root, old, old_starts, i2)
-                if following_node is None:
-                    continue
-                shared = True
         candidate = by_last.get(i1 - 1)
         if candidate is None:
             continue
@@ -1162,20 +1225,6 @@ def leading_comments(
             continue
         texts, joined, _offsets = _group_texts(old, old_starts, old_ends, group, first, i1 - 1)
         raw = old[old_starts[first] : old_ends[i1 - 1]]
-        if (
-            not entry
-            and not closed
-            and not (
-                _about_the_deleted(joined, _declared_names(covered), following_node, old, flag_key)
-                and _one_plain_sentence(texts, _declared_names(covered))
-            )
-        ):
-            continue
-        if entry and shared and entry_about is not None and entry_about(joined, texts):
-            # Another entry follows with no comment of its own, so the comment
-            # may head both; but it speaks of this one alone.
-            shared = False
-            own = True
         # A doc comment documents the declaration below it, so it is kept
         # unless that declaration was the flag's own and is gone.
         if (
@@ -1212,38 +1261,297 @@ def leading_comments(
     return found
 
 
-#: The grammars of the TypeScript family, the only ones the content test below
-#: has been measured on.
+def _bound_names(node: Node) -> list[str]:
+    """The names a declaration binds (a variable or lexical declaration, a
+    class field, or the export of one); ``[]`` for anything else."""
+    if node.type == "export_statement":
+        inner = node.child_by_field_name("declaration")
+        if inner is None:
+            return []
+        node = inner
+    if node.type in _TS_DECLARATIONS:
+        declarators = [c for c in node.named_children if c.type == "variable_declarator"]
+        return [n for d in declarators for n in _pattern_names(d.child_by_field_name("name"))]
+    if node.type in ("public_field_definition", "field_definition"):
+        name = node.child_by_field_name("name") or node.child_by_field_name("property")
+        # A string or computed name (`['k'] = …`, `[KEY] = …`) is spelled by no
+        # identifier token, so it would always look gone: it never counts.
+        if name is None or name.type not in ("identifier", "property_identifier", "private_property_identifier"):
+            return []
+        return [name.text.decode("utf-8", "replace")]
+    return []
+
+
+def _gone_prefix(
+    root: Node,
+    data: bytes,
+    starts: list[int],
+    row_of,
+    first: int,
+    end: int,
+    read: re.Pattern[bytes],
+    bound: frozenset[str],
+    after_names: frozenset[str],
+) -> int | None:
+    """The row after the declarations at the top of the replaced rows
+    ``first``..``end`` that the run provably deleted; ``None`` when the first
+    one is not.
+
+    Line matching cannot show a deletion once the statement below was
+    rewritten too, so only what the trees prove counts, and only a declaration
+    (a variable, a class field, or the export of one):
+
+    * every name it binds is spelled nowhere in the code after the run (no
+      identifier, type or property token): one whose read became a literal
+      (``export const ON = true``), or that was rewritten or moved, still is;
+    * and, unless it is the flag's own binding (:func:`_own_statement`),
+      nothing in the file before the run read its names outside it and the
+      declarations already taken: it was dead, never inlined into its uses
+      (``const adminView = on && user.isAdmin`` simplified into the ``if``
+      below keeps its comment, whose subject that line now is).
+
+    Anything else (an assignment, a call, a read the run replaced) is never
+    taken: it may survive in another form."""
+    taken: list[Node] = []
+    uses: dict[str, list[int]] | None = None
+    row = first
+    while row < end:
+        if not data[starts[row] : starts[row + 1] if row + 1 < len(starts) else len(data)].strip():
+            break  # a paragraph break: what follows is not the comment's
+        node = _statement_at(root, data, starts, row)
+        if node is None:
+            break
+        last = row_of(node.end_byte - 1)
+        if last >= end:
+            break
+        names = _bound_names(node)
+        if not names or any(n in after_names for n in names):
+            break
+        if not _own_statement(node, data, read, bound):
+            if uses is None:
+                uses = {}
+                for leaf in _descendants(root):
+                    if leaf.child_count == 0 and "identifier" in leaf.type:
+                        uses.setdefault(leaf.text.decode("utf-8", "replace"), []).append(leaf.start_byte)
+            spans = [(n.start_byte, n.end_byte) for n in (*taken, node)]
+            if any(
+                not any(a <= at < b for a, b in spans) for name in names for at in uses.get(name, ())
+            ):
+                break  # read elsewhere: inlined or simplified, not dead
+        taken.append(node)
+        row = last + 1
+    return row if row > first else None
+
+
+#: The grammars of the TypeScript family, where position decides (see
+#: :func:`leading_comments`).
 _TS_FAMILY = ("ts", "tsx", "js")
 
-#: Words of a key or an identifier that say nothing about what it is.
-_GENERIC_WORDS = frozenset({
-    "enabled", "disabled", "feature", "features", "flag", "flags", "gate", "gated", "toggle",
-    "default", "false", "true", "show", "shows", "web",
+
+def _attached_comment(
+    old: bytes,
+    old_root: Node,
+    old_starts: list[int],
+    old_ends: list[int],
+    old_lines: list[str],
+    new_lines: list[str],
+    by_last: dict,
+    i1: int,
+    i2: int,
+    j1: int,
+    *,
+    entry: bool,
+    read: re.Pattern[bytes],
+    bound: frozenset[str],
+):
+    """TypeScript family: the comment group directly above the deleted rows
+    ``old_lines[i1:i2]``, which stand at row ``j1`` of ``after``, as
+    ``(group, first, top, texts, joined, own, licence)``; ``None`` when there
+    is none or it is never taken.
+
+    The rows must be one of the flag's entries (``entry``) or whole statements.
+    Never taken: a group that does not stand in ``after`` line for line, one
+    holding a tool directive or opening on a tool's name, one on the file's
+    first line (a licence header) and one whose last line carries code after
+    it. ``licence`` says the group reads as a licence or legal notice (a
+    ``/*!`` comment, ``Copyright``, ``License``, ``SPDX``): never taken by
+    position, wherever it is, but still reported."""
+    if entry:
+        own = True
+    else:
+        covered = _whole_statements(old_root, old, old_starts, i1, i2, trailing_semicolon=True)
+        if covered is None:
+            return None
+        own = all(_own_statement(c, old, read, bound) for c in covered)
+    candidate = by_last.get(i1 - 1)
+    if candidate is None:
+        return None
+    group, first = candidate
+    top = j1 - (i1 - first)
+    if top < 0 or old_lines[first:i1] != new_lines[top:j1]:
+        return None
+    texts, joined, _offsets = _group_texts(old, old_starts, old_ends, group, first, i1 - 1)
+    if (
+        first == 0
+        or _has_directive(texts)
+        or _toolish(texts)
+        or old[group[-1].end_byte : old_ends[i1 - 1]].strip()
+    ):
+        return None
+    licence = bool(_LICENCE.search(joined)) or any(old[c.start_byte : c.end_byte].startswith(b"/*!") for c in group)
+    return group, first, top, texts, joined, own, licence
+
+
+#: A comment that reads as a licence or legal notice, which no rule here takes.
+_LICENCE = re.compile(r"\b(?:copyright|licen[cs](?:e|es|ed|ing)|spdx)\b|\(c\)|©", re.IGNORECASE)
+
+
+#: Nodes whose ``name`` field declares a name, in the TypeScript family.
+_NAMED_DECLARATIONS = frozenset({
+    "function_declaration", "generator_function_declaration", "function_signature", "class_declaration",
+    "abstract_class_declaration", "class", "interface_declaration", "type_alias_declaration", "enum_declaration",
+    "method_definition", "method_signature", "abstract_method_signature", "public_field_definition",
+    "internal_module", "module", "function_expression", "property_signature", "enum_assignment",
 })
-
-#: A word saying a comment speaks of several things, so it may head the entry
-#: or statement beside the deleted one as well.
-_SEVERAL = re.compile(
-    r"\b(?:both|these|those|together|several|each|every|all|two|three|pair|group|entries|flags|keys|"
-    r"toggles|gates|others?|siblings?|also|same|below|following|next|everything|block|section|"
-    r"experiments|features|changes)\b",
-    re.IGNORECASE,
-)
-
-#: A comment that heads a section or lists things: a colon before a list, a
-#: sequence (``then``) or an enumeration (a comma before ``and``).
-_HEADING = re.compile(r":\s|\bthen\b|,[^.]*\band\b", re.IGNORECASE)
+#: Nodes that bind the names of a pattern: a declarator's ``name``, a
+#: parameter's ``pattern``, an arrow's lone ``parameter``.
+_PATTERN_FIELDS = {
+    "variable_declarator": "name",
+    "required_parameter": "pattern",
+    "optional_parameter": "pattern",
+    "arrow_function": "parameter",
+    "catch_clause": "parameter",
+    "for_in_statement": "left",
+}
 
 
-def _identifiers(nodes: Iterable[Node]) -> list[str]:
-    """The text of every identifier leaf under ``nodes``."""
+def _pattern_names(node: Node | None) -> list[str]:
+    """The names a binding pattern binds: never a key of an object pattern nor
+    a default value."""
+    if node is None:
+        return []
+    if node.type in ("identifier", "shorthand_property_identifier_pattern", "this"):
+        return [node.text.decode("utf-8", "replace")] if node.type != "this" else []
+    if node.type == "pair_pattern":
+        return _pattern_names(node.child_by_field_name("value"))
+    if node.type in ("assignment_pattern", "object_assignment_pattern"):
+        return _pattern_names(node.child_by_field_name("left"))
     found = []
-    for node in nodes:
-        for leaf in _descendants(node):
-            if not leaf.children and "identifier" in leaf.type:
-                found.append(leaf.text.decode("utf-8", "replace"))
+    for child in node.named_children:
+        found += _pattern_names(child)
     return found
+
+
+def _declared_in(root: Node) -> set[str]:
+    """Every name the file declares: declarations, classes, interfaces, types,
+    members (an interface's or object type's fields, enum members),
+    parameters, destructured names, ``for … of`` bindings and imports
+    (``import x = require(…)`` too)."""
+    found: set[str] = set()
+    for node in _descendants(root):
+        if node.type in _NAMED_DECLARATIONS:
+            name = node.child_by_field_name("name")
+            if name is not None:
+                found.add(name.text.decode("utf-8", "replace"))
+        field = _PATTERN_FIELDS.get(node.type)
+        if field is not None:
+            found.update(_pattern_names(node.child_by_field_name(field)))
+        if node.type == "import_specifier":
+            local = node.child_by_field_name("alias") or node.child_by_field_name("name")
+            if local is not None:
+                found.add(local.text.decode("utf-8", "replace"))
+        elif node.type in ("import_clause", "namespace_import", "import_require_clause"):
+            found.update(c.text.decode("utf-8", "replace") for c in node.named_children if c.type == "identifier")
+        elif node.type == "enum_body":
+            found.update(
+                c.text.decode("utf-8", "replace") for c in node.named_children if c.type == "property_identifier"
+            )
+    return found
+
+
+#: A string literal, whose words are data and name no identifier.
+_STRING = re.compile(r"""(['"`])(?:\\.|(?!\1).)*\1""", re.DOTALL)
+
+
+def _code_shaped(name: str) -> bool:
+    """Whether ``name`` cannot be read as an English word: an inner capital, a
+    digit, ``_`` or ``$`` (``criticalEnabled``, ``MAX_SEATS``)."""
+    return re.search(r"[A-Z0-9_$]", name[1:]) is not None or name[:1] in ("_", "$")
+
+
+def _names_what_is_left(comment: str, declared: Iterable[str], following: Iterable[str]) -> bool:
+    """Whether ``comment`` names an identifier that is left: one ``declared``
+    in the file after the removal, or one of ``following``, the identifiers of
+    the code now directly below it (never a string, nor a property key: an
+    entry's key is another flag's, which is data, not a name).
+
+    A name counts when the comment spells it as code: whole and code-shaped
+    (``ownershipUiEnabled``; see :func:`_code_shaped`) or capitalised and
+    exactly as declared (``Banner``, ``React``), or, for a lowercase name that
+    reads as a word (``environment``, ``serve``), in backticks or called or
+    dereferenced (``serve()``, ``environment.id``). A file declares plenty of
+    plain words, and a comment that only uses one as English names nothing."""
+    names = set(declared) | set(following)
+    spelled = set(re.findall(r"[A-Za-z_$][\w$]*", comment))
+    for name in names & spelled:
+        if len(name) < 2 or name.lower() in _KEYWORDS:
+            continue
+        if _code_shaped(name) or name[:1].isupper():
+            return True
+        if re.search(r"`" + re.escape(name) + r"(?![\w$])|(?<![\w$.])" + re.escape(name) + r"(?:\(|\.[A-Za-z_$])", comment):
+            return True
+    return False
+
+
+#: Identifier nodes that name something in code; a ``property_identifier``
+#: (an object key, a member read off something) is not one.
+_NAME_NODES = frozenset({"identifier", "type_identifier", "shorthand_property_identifier", "nested_identifier"})
+
+
+def _following_names(root: Node, data: bytes, starts: list[int], row: int) -> frozenset[str]:
+    """The identifiers of the statement or entry that begins on line ``row``
+    of ``data`` (the code after the removal): never a string, a key or a
+    member name read off something."""
+    if row >= len(starts):
+        return frozenset()
+    line_end = starts[row + 1] if row + 1 < len(starts) else len(data)
+    line = data[starts[row] : line_end]
+    begin = starts[row] + (len(line) - len(line.lstrip()))
+    node, found = root, None
+    while True:
+        inner = next((c for c in node.children if c.start_byte <= begin < c.end_byte), None)
+        if inner is None:
+            break
+        if inner.start_byte == begin and (
+            _is_statement(inner)
+            or inner.type in ("pair", "property_signature")
+            or (inner.type == "object" and node.type == "array")
+        ):
+            found = inner
+            break
+        node = inner
+    if found is None:
+        # Not a statement of its own (an argument, a JSX child): its line.
+        return frozenset(
+            c.text.decode("utf-8", "replace")
+            for c in _descendants(root)
+            if c.type in _NAME_NODES and begin <= c.start_byte < line_end
+        )
+    if found.type == "pair":
+        found = found.child_by_field_name("value") or found
+    if found.type == "object":
+        # An element of an array registry: its ``key`` holds the flag's key
+        # (another flag's, a constant of it), which is data, not a name.
+        parts = [
+            c.child_by_field_name("value") if c.type == "pair" else c
+            for c in found.named_children
+            if not (c.type == "pair" and (c.child_by_field_name("key") or c).text == b"key")
+        ]
+        return frozenset(
+            d.text.decode("utf-8", "replace") for part in parts if part is not None
+            for d in _descendants(part) if d.type in _NAME_NODES
+        )
+    return frozenset(c.text.decode("utf-8", "replace") for c in _descendants(found) if c.type in _NAME_NODES)
 
 
 def _statement_at(root: Node, data: bytes, starts: list[int], row: int) -> Node | None:
@@ -1263,157 +1571,25 @@ def _statement_at(root: Node, data: bytes, starts: list[int], row: int) -> Node 
         node = inner
 
 
-def _entry_comment_about(old_lines: list[str], first: int, end: int, flag_key: str):
-    """A test of a comment group above the deleted entry on
-    ``old_lines[first:end]``, which another entry follows: whether it names that
-    entry and no other key of the table (see :func:`_about_the_deleted`). The
-    following entry is the next line and the lines indented under it (a
-    multi-line value) and its closing line. Returns ``None`` when no entry
-    follows; the predicate takes the comment's text and its lines."""
-    if end >= len(old_lines):
-        return None
-    indent = len(old_lines[end]) - len(old_lines[end].lstrip())
-    stop = end + 1
-    while stop < len(old_lines) and old_lines[stop].strip() and (
-        len(old_lines[stop]) - len(old_lines[stop].lstrip()) > indent
-        or old_lines[stop].lstrip().startswith(("}", "]", ")"))
-    ):
-        stop += 1
-    following = "\n".join(old_lines[end:stop])
-    here = len(old_lines[first]) - len(old_lines[first].lstrip())
-    others = {
-        m.group(1)
-        for line in old_lines
-        if len(line) - len(line.lstrip()) == here
-        and (m := re.match(r"\s*['\"]?([\w.\-]+)['\"]?\s*:", line))
-        and m.group(1) != flag_key
-    }
-    return lambda comment, texts: (
-        _names_the_deleted(comment, [], following, flag_key)
-        and _one_plain_sentence(texts, [], (flag_key, others))
-    )
-
-
-def _key_runs(flag_key: str) -> list[re.Pattern[str]]:
-    """Patterns spelling the key's words as a run, case and separators aside:
-    the whole key and each tail of it of two words or more
-    (``web-flag-evaluation-analytics``, ``flag-evaluation-analytics``,
-    ``evaluation-analytics``), and a one-word key spelled as it is."""
-    words = [w.lower() for w in re.split(r"[-_.\s]+|(?<=[a-z0-9])(?=[A-Z])", flag_key) if w]
-    runs = [words[i:] for i in range(len(words)) if len(words) - i >= 2] or [words]
-    patterns = []
-    for run in runs:
-        if not any(len(w) >= 5 and w not in _GENERIC_WORDS for w in run):
-            continue
-        patterns.append(re.compile(r"(?<![A-Za-z0-9])" + r"[\s_-]+".join(map(re.escape, run)) + r"(?![A-Za-z0-9])", re.IGNORECASE))
-    return patterns
-
-
-def _names_the_deleted(comment: str, deleted: list[str], following: str | list[str], flag_key: str) -> bool:
-    """See :func:`_about_the_deleted`. ``deleted`` is the deleted statements'
-    identifiers (none for an entry, which the key names)."""
-    if _SEVERAL.search(comment) or _HEADING.search(comment):
-        return False
-    after = following if isinstance(following, str) else " ".join(following)
-    spelled = set(re.findall(r"[A-Za-z_$][\w$]*", comment))
-    # Anything the next statement or entry is called, spelled or run together.
-    if {n for n in re.findall(r"[A-Za-z_$][\w$]*", after) if len(n) >= 4 and n.lower() not in _GENERIC_WORDS} & spelled:
-        return False
-    named = any(p.search(comment) for p in _key_runs(flag_key)) or any(
-        len(n) >= 5 and n in spelled for n in deleted
-    )
-    return named
-
-
-def _about_the_deleted(comment: str, declared: list[str], following: Node, data: bytes, flag_key: str) -> bool:
-    """Whether a comment directly above a deleted run, with another statement
-    directly below it, names what was deleted and nothing of what follows.
-
-    Position alone cannot say: the comment may head both statements. Wording
-    can, in one direction only, and only when it names the thing: the flag's
-    key (or its words as a run, ``flag evaluation analytics``) or a name the
-    deleted statements declare (a declarator's name or pattern, never an
-    identifier they merely read), spelled whole. A word they
-    merely share (``permanent`` and ``showPermanence``) is not enough, since a
-    sentence about the statement below reads the same. A comment that
-    speaks of several things, lists them or reads as a heading stays."""
-    return _names_the_deleted(comment, declared, _identifiers([following]), flag_key)
-
-
-def _declared_names(nodes: Iterable[Node]) -> list[str]:
-    """The names the deleted statements DECLARE: each declarator's name or
-    destructuring pattern. Not what they read (``client``, ``isPermanent``)."""
-    found = []
-    for node in nodes:
-        for inner in _descendants(node):
-            if inner.type != "variable_declarator":
-                continue
-            target = inner.child_by_field_name("name")
-            if target is None:
-                continue
-            for leaf in _descendants(target):
-                if not leaf.children and "identifier" in leaf.type:
-                    found.append(leaf.text.decode("utf-8", "replace"))
-    return found
-
-
-#: A line that reads as a tool's comment, never prose, by its first word.
+#: A comment line that reads as a tool's, never prose, by its first word: a
+#: tool's name as the tool spells it (lowercase: ``Webpack bundles it`` is
+#: prose), or a pragma the build reads (``@refresh reset``, ``@jsx h``,
+#: ``@license`` text a minifier keeps).
 _TOOLISH = re.compile(
     r"\s*(?:eslint|globals?\b|exported\b|v8\b|c8\b|istanbul|prettier|webpack|jshint|jslint|tslint|biome|"
-    r"ts-|noinspection|spdx|sonar|jscpd|vite|rollup|sourceMappingURL|sourceURL|@)",
-    re.IGNORECASE,
+    r"ts-|noinspection|spdx|sonar|jscpd|vite|rollup|sourceMappingURL|sourceURL|"
+    r"@(?:refresh|jsx|jsxImportSource|jsxFrag|jsxRuntime|vite-ignore|license|preserve|flow|format|prettier)\b)"
 )
 
-#: Characters and words that never occur in one plain sentence about a thing:
-#: a tool's arguments, an issue number, an assignment, a list or a second clause.
-_NOT_PLAIN = re.compile(
-    r"[@#=:;/&|,\\\u2014\u2013]| - |\b(?:and|or|plus|then|with|followed)\b", re.IGNORECASE
-)
-#: The same for a registry entry's comment, where ``and`` is allowed: the
-#: guard there is that the comment names no other key of the table.
-_NOT_PLAIN_ENTRY = re.compile(r"[@#=:;/&|\\]| - |\b(?:plus|then)\b", re.IGNORECASE)
 
-
-def _one_plain_sentence(
-    texts: list[str], declared: list[str], entry: tuple[str, set[str]] | None = None
-) -> bool:
-    """Whether the comment group is plain prose of the one shape that is deleted
-    when it merely sits above something the run deleted.
-
-    A whitelist, so a tool comment this module has never heard of stays: it
-    starts with an uppercase letter or with the name the statement declared
-    (tool comments start lowercase), holds none of ``@ # = : ; /``, ``&``,
-    `` - ``, a bare ``and``, ``plus`` or ``then`` (an issue reference such as
-    ``(#4643)`` is set aside first), has no line opening on a tool's name, and
-    is ONE sentence.
-
-    ``entry`` is ``(key, other keys of the table)`` for a registry entry, where
-    a group may run to several sentences, and say ``and``, when EVERY sentence
-    names the deleted key (its words as a run, or the key itself) and none
-    names another key of the table, as a run or whole."""
-    lines = []
+def _toolish(texts: list[str]) -> bool:
+    """Whether any line of the comment group opens on a tool's name."""
     for text in texts:
         for line in text.split("\n"):
             line = re.sub(r"\s*\*+/\s*$", "", re.sub(r"^\s*(?:/\*+|\*+(?!/)|/{2,})\s*", "", line)).strip()
-            if line:
-                lines.append(line)
-    if not lines or any(_TOOLISH.match(line) for line in lines):
-        return False
-    whole = re.sub(r"\s*\(?#\d+\)?", "", " ".join(lines)).strip()
-    if (_NOT_PLAIN if entry is None else _NOT_PLAIN_ENTRY).search(whole):
-        return False
-    if not (whole[:1].isupper() or any(whole.startswith(name) for name in declared)):
-        return False
-    sentences = [x for x in re.split(r"(?<=[.!?])\s+", whole) if x]
-    if entry is not None:
-        key, others = entry
-        for other in others:
-            if other in whole or any(p.search(whole) for p in _key_runs(other)):
-                return False
-        if len(sentences) > 1:
-            # Several sentences are one thing only when each is about the key.
-            return all(key in x or any(p.search(x) for p in _key_runs(key)) for x in sentences)
-    return len(sentences) <= 1
+            if line and _TOOLISH.match(line):
+                return True
+    return False
 
 
 #: Tool comments the directive list above does not name, spelled lowercase as
@@ -1504,9 +1680,15 @@ def _key_first(flag_key: str) -> re.Pattern[bytes]:
     return re.compile(rb"\(\s*(['\"`])" + re.escape(flag_key.encode()) + rb"\1\s*[,)]")
 
 
-def _whole_statements(root: Node, data: bytes, starts: list[int], first: int, end: int) -> list[Node] | None:
+def _whole_statements(
+    root: Node, data: bytes, starts: list[int], first: int, end: int, *, trailing_semicolon: bool = False
+) -> list[Node] | None:
     """The statements lines ``first`` to ``end`` (exclusive) of ``data`` hold,
-    when they hold exactly one or more complete statements and nothing else."""
+    when they hold exactly one or more complete statements and nothing else.
+
+    ``trailing_semicolon`` (the TypeScript family only) also accepts a bare
+    ``;`` after the last one: a class body holds the ``;`` that ends a field
+    as a child of its own, outside the ``public_field_definition``."""
     ends = [*(s - 1 for s in starts[1:]), len(data)]
     begin = starts[first] + (len(data[starts[first] : ends[first]]) - len(data[starts[first] : ends[first]].lstrip()))
     finish = ends[end - 1]
@@ -1529,7 +1711,11 @@ def _whole_statements(root: Node, data: bytes, starts: list[int], first: int, en
         covered = [node]
     else:
         covered = [c for c in node.named_children if c.start_byte >= begin and c.end_byte <= finish]
-        if not covered or covered[0].start_byte != begin or covered[-1].end_byte != finish:
+        if not covered or covered[0].start_byte != begin:
+            return None
+        if covered[-1].end_byte != finish and not (
+            trailing_semicolon and data[covered[-1].end_byte : finish].strip() in (b"", b";")
+        ):
             return None
     return covered if all(_is_statement(c) for c in covered) else None
 

@@ -8,6 +8,76 @@ has no section here is refused before anything is built. Changes that have not
 been released yet are kept as separate notes and gathered into the version's
 section when it is released.
 
+## 2.28.3
+
+### Added
+
+- **TypeScript and JavaScript:** an `isolated-test-mocks` input (`FEATUREFLIP_ISOLATED_TEST_MOCKS`, default `false`). Set to `true`, it declares that each test file runs in a module registry of its own (the Jest and Vitest default) that no test file is loaded by another file, and that your setup files do not load application code under a test's mocks. A test that replaces the module declaring a flag's key constant (`jest.mock("./keys", () => ({ … }))`) then refuses the flag only when its own imports, or a setup file's, may reach a read of that constant, instead of always. Reach is still worked out from your repository and fails closed (an import that cannot be resolved counts as reaching), setup files are still followed, a mock in a `__mocks__` file, a setup file, a test helper or a test file another file may load (a glob or `require.context` that may match it included) always counts, and any `isolate` option not spelled as a literal `true` counts as a shared registry. The claim is yours: if a test file's mocks can act in another test's registry, the removal can be wrong. Available in the GitHub Action, the CircleCI orb and the GitLab component.
+- JavaScript and TypeScript: a test-file helper named for flags (`renderWithFlag`, `renderWithGates`) that the run took a parameter from, and that has nothing left that may carry a flag, is listed in the pull request with the other kept test lines that may still describe the removed branch.
+
+### Changed
+
+- TypeScript and JavaScript: a comment directly above a statement or registry
+  entry the removal deletes now goes with it, whatever it says, even when
+  another statement or entry follows it with no blank line, or the line below
+  was rewritten too (an `if` on the deleted variable unwrapped). It used to stay
+  above the next line, where it read as that line's comment. It is kept, and
+  listed in the pull request, only when it names something still in the file:
+  an identifier the file still declares (members of interfaces, types and
+  enums included) or one in the code now below it, spelled as code
+  (`ownershipEnabled`, `Banner`, or `` `environment` ``). Another flag's key
+  does not keep it. Tool directives, a comment on a file's first line, licence
+  and legal comments (`/*! … */`, `Copyright`, `SPDX`) and a doc comment of a
+  declaration that stays are never taken. Each removed comment is listed in
+  full in the pull request, and one that cannot be cut out cleanly is listed
+  instead of going unmentioned.
+
+### Fixed
+
+- TypeScript and JavaScript: three phrases that only pointed at the removed
+  flag are cut from a comment that otherwise stays, instead of the whole
+  comment being listed for you to reword: a parenthetical holding just the
+  key ("show the section (the `new-checkout` flag)." becomes "show the
+  section."), a leading clause that only says the code does not read the flag
+  ("Does not check the `new-checkout` flag; it is driven by the plan." becomes
+  "It is driven by the plan."), and a `Like <name>:` lead-in naming a
+  variable the removal deleted. Each is listed as a reworded comment.
+- TypeScript and JavaScript tests: an emptied override argument and the helper
+  parameter that carried it are now removed when the test provider is imported
+  through a module that other tests mock for something else
+  (`vi.mock("./lib", async (importOriginal) => ({ ...(await importOriginal()), useFlag: () => false }))`).
+  A mock whose inline factory names none of the provider's names and hands out
+  nothing but the module's own original cannot stand in for it, so it no longer
+  keeps the argument. A mock without a factory, or one that names the provider,
+  still does, as does a factory with a `__proto__` key, and any such mock
+  while a file in the repository references the mocked module in a way that
+  could hold its object (a default import, `require`, `import("./lib")`, an
+  `import.meta.glob` or `require.context` covering it, or a namespace import
+  used for anything but reading a named member). The same holds for a default argument left out of a
+  function reached through such a module.
+- TypeScript and JavaScript tests: an emptied override under a wrapper that
+  changes only its type (`{} as Partial<Flags>`, `{} satisfies Flags`, `({})`)
+  is removed with its parameter, as a plain `{}` is, when every such wrapped
+  `{}` is one this removal emptied. A helper already called with a wrapped
+  `{}` before the run keeps its parameter, even when the removal also took
+  out an earlier parameter.
+- TypeScript and JavaScript tests: when a helper loses its last parameter, the
+  parameter list it leaves with one element goes back on one line where it
+  fits (`(component: ReactElement) =>`) instead of keeping a trailing comma.
+- TypeScript and JavaScript tests: a helper parameter whose own name appears
+  in its signature only as a string or a property name
+  (`flags: Parameters<typeof Provider>[0]["flags"]`) is no longer kept for
+  that reason.
+- TypeScript and JavaScript tests: a helper's emptied override is also
+  removed when the only other use of the name holding it
+  (`const FLAGS_ON = {}`) was in a test this removal deletes.
+- A mock factory that loads the original module with a type argument
+  (`await importOriginal<typeof import("./lib")>()`) is now read as the
+  original module.
+- JavaScript and TypeScript: a kept test titled for the flag's kept state is reworded in two more shapes, a `snake_case` identifier (`nav_entry_shown_when_flag_on` becomes `nav_entry_shown`) and a phrase without an article (`renders the tab when flag on` becomes `renders the tab`; only "flag" may lose its article). A bare "flag" there counts as this flag when the test's `describe` sets this flag and no other.
+- JavaScript and TypeScript: a test that ran both branches and lost the part that ran the removed one also loses the alternative in its title that names it (`hides the button when the flag is off or a single environment exists` becomes `hides the button when a single environment exists`).
+- JavaScript and TypeScript: a setup call just before the cut part of such a test goes with it when the kept part starts by replacing the whole answer of the same mock (`mockReturnValue` and the like, directly or through a one-line helper of the same file), instead of being left in the test doing nothing, and only when its arguments write nothing (literals, same-file builders of them, or calls listed in `side-effect-free-calls`). Any other call stays.
+
 ## 2.28.2
 
 ### Fixed

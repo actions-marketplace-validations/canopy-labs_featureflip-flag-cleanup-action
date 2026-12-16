@@ -56,6 +56,7 @@ from flag_cleanup import (
     orchestrate,
     pr_content,
     source_index,
+    ts_key_mocks,
     ts_key_names,
     ts_workspace,
     trusted_loggers,
@@ -76,7 +77,8 @@ from flag_cleanup.inert_load import DECLARED_LOAD
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
 from flag_cleanup.mock_stubs import INERT_OVERRIDE, PINNED_STUB
 from flag_cleanup.ts_tests import (
-    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_PREMISE, STALE_TITLE, VACUOUS_ASSERTION,
+    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_HELPER, STALE_PREMISE, STALE_TITLE,
+    VACUOUS_ASSERTION,
 )
 
 logger = logging.getLogger(__name__)
@@ -623,7 +625,9 @@ def _regenerate(
             config.code_keys()
         ), ts_workspace.following(
             config.workspace_packages == "follow"
-        ), trusted_loggers.declaring(config.trusted_loggers), orchestrate.piranha_transform(
+        ), trusted_loggers.declaring(config.trusted_loggers), ts_key_mocks.isolating(
+            config.isolated_test_mocks
+        ), orchestrate.piranha_transform(
             candidate, config, ledger, known_flag_keys
         ) as (
             diff,
@@ -927,7 +931,7 @@ def _dry_run_caveats(
     )
     reworded_comments = sum(1 for _, kind, _ in bindings if kind == comment_sentences.REWORDED_KIND)
     renamed_tests = sum(1 for _, kind, _ in bindings if kind == RENAMED_TEST)
-    scaffolding = sum(1 for _, kind, _ in bindings if kind in (VACUOUS_ASSERTION, STALE_TITLE, STALE_PREMISE))
+    scaffolding = sum(1 for _, kind, _ in bindings if kind in (VACUOUS_ASSERTION, STALE_TITLE, STALE_PREMISE, STALE_HELPER))
     identical_tests = sum(1 for _, kind, _ in bindings if kind == IDENTICAL_TEST)
     removed_defaults = sum(1 for _, kind, _ in bindings if kind == REMOVED_DEFAULT)
     off_branch = sum(1 for _, kind, _ in bindings if kind == OFF_BRANCH_TEST)

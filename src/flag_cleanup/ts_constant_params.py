@@ -462,7 +462,42 @@ def drop_empty_object_params(
         accepted.extend(planned)
     if not accepted:
         return after
-    return _splice(data, accepted, language) or after
+    if _splice(data, accepted, language) is None:
+        return after
+    return _joined(data, accepted, language, path, before, repo_dir) or _splice(data, accepted, language) or after
+
+
+def _joined(
+    data: bytes, edits: list[Edit], language: str, path: str | None, original: str, repo_dir: str | None
+) -> str | None:
+    """``data`` with ``edits`` applied, each parameter or argument list the
+    deletions left with one element put back on one line when it fits (see
+    :mod:`flag_cleanup.ts_list_join`): ``(\\n  component,\\n) =>`` becomes
+    ``(component) =>``. The written ``{}`` go in first; they shrink no list."""
+    from flag_cleanup import ts_list_join
+
+    if path is None or repo_dir is None:
+        return None
+    width = ts_list_join.line_limit(path, original, repo_dir)
+    if width is None:
+        return None
+    written = sorted((s, e, t) for s, e, t in edits if t)
+    deletions = sorted((s, e) for s, e, t in edits if not t)
+    for start, end, text in reversed(written):
+        data = data[:start] + text + data[end:]
+
+    def moved(offset: int) -> int:
+        return offset + sum(len(t) - (e - s) for s, e, t in written if e <= offset)
+
+    try:
+        source = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    result = ts_list_join.splice(source, [(moved(s), moved(e)) for s, e in deletions], language, width)
+    root = _parse(result, language)
+    if root.has_error or _orphan_comma(root):
+        return None
+    return result
 
 
 def _scoped_functions(root: Node, data: bytes) -> list[tuple[str, Node, set[int], Node]]:
@@ -500,6 +535,48 @@ def _scoped_functions(root: Node, data: bytes) -> list[tuple[str, Node, set[int]
 
 def _empty_object(node: Node) -> bool:
     return node.type == "object" and not node.named_children
+
+
+def _empty_argument(node: Node) -> bool:
+    """Whether an argument is ``{}``, also under wrappers that change only its
+    type: ``{} as T``, ``{} satisfies T``, ``({})`` or ``{}!``. Each passes
+    the same fresh empty object at run time, so it goes as ``{}`` does."""
+    while node.type in _TYPE_ONLY:
+        inner = [c for c in node.named_children if c.type != "comment"]
+        if not inner or len(inner) > 2:
+            return False
+        node = inner[0]
+    return _empty_object(node)
+
+
+def _position_before(root: Node, data: bytes, name: str, param: str) -> int | None:
+    """Where the parameter ``param`` stood among the positional parameters
+    of the one function the customer's file declared as ``name``; None when
+    there is not exactly one, or it had no such parameter."""
+    found = []
+    for node in _walk(root):
+        if node.type in ("function_declaration", "generator_function_declaration"):
+            declared = node.child_by_field_name("name")
+            if declared is not None and _text(declared, data) == name:
+                found.append(node)
+        elif node.type == "variable_declarator":
+            declared = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+            if declared is not None and _text(declared, data) == name and value is not None:
+                found.append(value)
+    if len(found) != 1 or found[0].child_by_field_name("parameters") is None:
+        return None
+    positional = [p for p in _items(found[0].child_by_field_name("parameters")) if not _is_this(p)]
+    for position, parameter in enumerate(positional):
+        pattern = parameter.child_by_field_name("pattern")
+        if pattern is not None and pattern.type == "identifier" and _text(pattern, data) == param:
+            return position
+    return None
+
+
+def _wrapped_empty(node: Node) -> bool:
+    """Whether an argument is ``{}`` under a type-only wrapper."""
+    return _empty_argument(node) and not _empty_object(node)
 
 
 def _is_empty_record(annotation: Node | None, data: bytes) -> bool:
@@ -634,14 +711,16 @@ def _plan_empty_at(
     if any(c.type == "spread_element" for a in calls for c in _items(a)):
         return None
     explicit = 0
+    wrapped = 0
     names: list[str] = []
     for arguments in calls:
         items = _items(arguments)
         if len(items) > index + 1 and last:
             return None
         if len(items) >= index + 1:
-            if _empty_object(items[index]):
+            if _empty_argument(items[index]):
                 explicit += 1
+                wrapped += not _empty_object(items[index])
             elif _bound_to_empty(items[index], root, data, strict=True):
                 explicit += 1
                 names.append(_text(items[index], data))
@@ -655,13 +734,25 @@ def _plan_empty_at(
         shared = True
         if not _only_named_by(names, calls, index, parameter, root, data):
             return None
+    if wrapped:
+        # `{} as T` the customer wrote is theirs to keep: a wrapped `{}` goes
+        # only when the file held none before the run, so each is one the
+        # run emptied. The customer's calls are read at the parameter's own
+        # place in the customer's declaration, found by its name: an earlier
+        # parameter the run removed moved every later argument.
+        position = _position_before(old_root, old_data, name, param)
+        if position is None or any(
+            len(_items(a)) > position and _wrapped_empty(_items(a)[position])
+            for a in _plain_calls(old_root, old_data, name)
+        ):
+            return None
     if not _is_empty_record(parameter.child_by_field_name("type"), data):
         old = sum(
             1
             for a in _plain_calls(old_root, old_data, name)
             if len(_items(a)) > index
             and (
-                _empty_object(_items(a)[index])
+                _empty_argument(_items(a)[index])
                 or _bound_to_empty(_items(a)[index], old_root, old_data, strict=False)
             )
         )
@@ -724,7 +815,9 @@ def _spelled_in_signature(function: Node, parameter: Node, name: str, data: byte
     """Whether ``name`` is spelled anywhere in the function's signature other
     than as the parameter's own binding: a later parameter's default, type or
     pattern, the return annotation (``asserts name``, ``name is T``), or a
-    type parameter's constraint. Deleting the parameter would orphan it."""
+    type parameter's constraint. Deleting the parameter would orphan it.
+    A string's text (``Props['flags']``) and a property name (``{ flags:
+    boolean }``, ``x.flags``) are not the binding, so they do not count."""
     own = parameter.child_by_field_name("pattern")
     wanted = name.encode("utf-8")
     for field in ("parameters", "return_type", "type_parameters"):
@@ -732,8 +825,11 @@ def _spelled_in_signature(function: Node, parameter: Node, name: str, data: byte
         if part is None:
             continue
         for node in _walk(part):
-            if node.child_count == 0 and node.text == wanted and (own is None or node.id != own.id):
-                return True
+            if node.child_count != 0 or node.text != wanted or (own is not None and node.id == own.id):
+                continue
+            if node.type in ("string_fragment", "property_identifier"):
+                continue
+            return True
     return False
 
 

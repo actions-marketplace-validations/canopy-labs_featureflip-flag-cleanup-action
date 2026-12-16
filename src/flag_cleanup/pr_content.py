@@ -77,7 +77,8 @@ from flag_cleanup.ts_tests import REMOVED_DEFAULT, RENAMED_TEST
 from flag_cleanup.ts_test_providers import UNWRAPPED_PROVIDER
 from flag_cleanup.ts_hook_deps import EMPTIED_EFFECT
 from flag_cleanup.ts_tests import (
-    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_PREMISE, STALE_TITLE, VACUOUS_ASSERTION,
+    IDENTICAL_TEST, OFF_BRANCH_TEST, REMOVED_DEFAULT, RENAMED_TEST, STALE_HELPER, STALE_PREMISE, STALE_TITLE,
+    VACUOUS_ASSERTION,
 )
 from flag_cleanup.urls import without_userinfo
 
@@ -251,6 +252,7 @@ REPORTED_BINDING_KINDS = frozenset(
         VACUOUS_ASSERTION,
         STALE_TITLE,
         STALE_PREMISE,
+        STALE_HELPER,
         IDENTICAL_TEST,
         OFF_BRANCH_TEST,
         UNWRAPPED_PROVIDER,
@@ -914,12 +916,13 @@ def _readiness_lines(rows: list[tuple[str, str, str]]) -> list[str]:
     return lines
 def _test_scaffolding_lines(
     vacuous: list[tuple[str, str]], titles: list[tuple[str, str]], premises: list[tuple[str, str]] = (),
+    helpers: list[tuple[str, str]] = (),
 ) -> list[str]:
     """The callout naming each kept test line that may still describe the
     removed branch, or nothing."""
-    if not vacuous and not titles and not premises:
+    if not vacuous and not titles and not premises and not helpers:
         return []
-    count = len(vacuous) + len(titles) + len(premises)
+    count = len(vacuous) + len(titles) + len(premises) + len(helpers)
     lines = [
         f"> **{count} test line{'' if count == 1 else 's'} may still describe the removed "
         f"branch.** Each is in a test this pull request kept. Check "
@@ -950,6 +953,14 @@ def _test_scaffolding_lines(
         lines += [f">   - {_md_code(path)}: {_md_code(text)}" for path, text in premises[:20]]
         if len(premises) > 20:
             lines.append(f">   - ...and {len(premises) - 20} more")
+    if helpers:
+        lines.append(
+            "> - A test helper whose name still speaks of a flag, though this pull request took "
+            "out the flag it was given; only the name is out of date:"
+        )
+        lines += [f">   - {_md_code(path)}: {_md_code(text)}" for path, text in helpers[:20]]
+        if len(helpers) > 20:
+            lines.append(f">   - ...and {len(helpers) - 20} more")
     return [*lines, ""]
 
 
@@ -1470,8 +1481,10 @@ def _removed_comment_lines(removed: list[tuple[str, str]]) -> list[str]:
         "this flag's read, a variable holding it or its registry entry, which "
         "this pull request deleted, or described the flag's state directly "
         "above a statement this pull request deleted, or was a paragraph of "
-        "its own above statements this pull request deleted, so it described "
-        "code that is gone, or was a tool directive for the line below it "
+        "its own above statements this pull request deleted, or (TypeScript "
+        "and JavaScript) sat directly above a statement or registry entry this "
+        "pull request deleted and named nothing still in the file, so it "
+        "described code that is gone, or was a tool directive for the line below it "
         "(`//nolint`, `eslint-disable-next-line`) whose statements this pull "
         "request deleted, so it suppressed nothing. A comment that names this flag and also says something "
         "else is kept, and listed further down. The removed comments, in full:",
@@ -1520,8 +1533,10 @@ def _reworded_comment_lines(reworded: list[tuple[str, str]]) -> list[str]:
     return [
         f"> **{count} {noun} reworded.** Each had text that named this flag "
         "(or a type this pull request deletes, or was the flag's half of a "
-        "condition such as `release flag + Pro plan`, or a `key=value` item "
-        "in a list) and was cut down to the rest. Nothing else in the comment "
+        "condition such as `release flag + Pro plan`, a `key=value` item "
+        "in a list, a parenthetical such as `(the flag)`, a leading `Does not "
+        "check the flag;` or a `Like <deleted name>:` lead-in) and was cut down "
+        "to the rest. Nothing else in the comment "
         "was touched, but read each result once, since a comment is prose and "
         "nothing checks it:",
         ">",
@@ -1867,17 +1882,19 @@ def _off_branch_test_lines(rows: list[tuple[str, str]], deleted: str) -> list[st
 
 def _renamed_test_lines(renamed: list[tuple[str, str, str]], kept: str) -> list[str]:
     """The callout naming each test title rewritten because it named the
-    flag's KEPT state, old and new, or nothing."""
+    flag's kept state, or the removed one the kept test no longer runs, old
+    and new, or nothing."""
     if not renamed:
         return []
     count = len(renamed)
     noun = "test was" if count == 1 else "tests were"
     return [
         f"> **{count} {noun} renamed.** {'Its' if count == 1 else 'Each'} title "
-        f"said it tests this flag's **{kept}** branch, the one this pull request "
-        "keeps, so once the flag is gone that condition no longer exists. The "
-        "condition was dropped from the title and the rest was kept. The edit "
-        "was made from the title alone, so check each one:",
+        "named a condition on this flag that no longer exists once the flag is "
+        f"gone: its **{kept}** branch, the one this pull request keeps, or the "
+        "branch it removes, which the test no longer runs. The condition was "
+        "dropped from the title and the rest was kept. The edit was made from "
+        "the title alone, so check each one:",
         ">",
         *[
             f"> - {_md_code(path)}: {_md_code(old)} → {_md_code(new)}"
@@ -2711,6 +2728,9 @@ def pr_body(
     stale_premises = [
         (path, text) for path, kind, text in bindings if kind == STALE_PREMISE
     ]
+    stale_helpers = [
+        (path, text) for path, kind, text in bindings if kind == STALE_HELPER
+    ]
     identical_tests = [
         (path, text) for path, kind, text in bindings if kind == IDENTICAL_TEST
     ]
@@ -2741,7 +2761,7 @@ def pr_body(
     lines += _failing_assertion_lines(failing_assertions)
     lines += _removed_state_test_lines(removed_state_tests)
     lines += _removed_state_mixed_test_lines(removed_state_mixed_tests)
-    lines += _test_scaffolding_lines(vacuous_assertions, stale_titles, stale_premises)
+    lines += _test_scaffolding_lines(vacuous_assertions, stale_titles, stale_premises, stale_helpers)
     lines += _identical_test_lines(identical_tests)
     lines += _constant_guard_lines(constant_guards)
     lines += _collapsed_function_lines(

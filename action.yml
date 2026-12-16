@@ -1,13 +1,7 @@
 name: 'Featureflip Flag Cleanup'
 description: >-
-  Deterministically remove dead/stale feature flags from TypeScript, TSX,
-  JavaScript, PHP, Blade, Ruby, ERB, Dart, Java, C#, Go, Python, Kotlin and Swift
-  source
-  using
-  Featureflip's
-  removal-candidates API
-  and AST-level source transforms, opening one pull request per flag (draft for
-  Stale, ready for review for Dead). No LLM.
+  Removes dead Featureflip feature flags from your code, one pull request per
+  flag. Works on the syntax tree, with no LLM.
 author: 'Featureflip'
 branding:
   icon: 'trash-2'
@@ -371,6 +365,22 @@ inputs:
       `import-unresolved`. Any other value fails the run immediately (exit 2).
     required: false
     default: 'off'
+  isolated-test-mocks:
+    description: >-
+      TypeScript and JavaScript only. `true` declares that each of your test
+      files runs in a module registry of its own (the Jest and Vitest
+      default), that no test file is loaded by another file, and that no
+      setup file loads your application code under a test's mocks. A test
+      that replaces the module declaring a flag's key constant
+      (`vi.mock("./keys", () => ({ … }))`) then refuses the flag only when its
+      own imports, or a setup file's, may reach a read of that constant;
+      setup files are still followed. On your word, not a proof: if a test
+      file's mocks can act in another test's registry, the removal can be
+      wrong. `false` (the default) keeps every such mock a refusal. Also
+      accepted: 1/0, yes/no, on/off; any other value fails the run
+      immediately (exit 2).
+    required: false
+    default: 'false'
   flag-maps:
     description: >-
       TypeScript and JavaScript only: comma-separated names of objects whose
@@ -543,6 +553,7 @@ runs:
     FEATUREFLIP_KEY_ALIASES: ${{ inputs.key-aliases }}
     FEATUREFLIP_FLAG_MAPS: ${{ inputs.flag-maps }}
     FEATUREFLIP_WORKSPACE_PACKAGES: ${{ inputs.workspace-packages }}
+    FEATUREFLIP_ISOLATED_TEST_MOCKS: ${{ inputs.isolated-test-mocks }}
     FEATUREFLIP_DIRECTORIES: ${{ inputs.directories }}
     FEATUREFLIP_IGNORE: ${{ inputs.ignore }}
     FEATUREFLIP_FLAGS: ${{ inputs.flags }}

@@ -245,6 +245,13 @@ class Config:
     #: ``import-unresolved`` (``off``, the default); see
     #: :func:`flag_cleanup.ts_workspace.following`.
     workspace_packages: str = "off"
+    #: ``isolated-test-mocks``: TypeScript and JavaScript. The customer's word
+    #: that each test file runs in a module registry of its own and that no
+    #: setup file loads application code under a test's mocks, so a module
+    #: mock of a key constant's module counts only for a test file whose own
+    #: loads (or a setup file's) may reach a read. See
+    #: :func:`flag_cleanup.ts_key_mocks.isolating`.
+    isolated_test_mocks: bool = False
 
     def code_key(self, flag_key: str) -> str:
         """``flag_key`` as the code spells it: its alias, or itself."""
@@ -448,6 +455,9 @@ class Config:
             key_aliases=_parse_key_aliases(_get(env, "FEATUREFLIP_KEY_ALIASES", "")),
             flag_maps=flag_maps,
             workspace_packages=_parse_workspace_packages(_get(env, "FEATUREFLIP_WORKSPACE_PACKAGES", "off")),
+            isolated_test_mocks=_parse_bool(
+                "FEATUREFLIP_ISOLATED_TEST_MOCKS", _get(env, "FEATUREFLIP_ISOLATED_TEST_MOCKS", "false")
+            ),
         )
 
 

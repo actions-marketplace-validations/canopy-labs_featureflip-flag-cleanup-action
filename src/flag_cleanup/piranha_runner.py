@@ -159,6 +159,7 @@ from flag_cleanup import (
     call_site_comments,
     comment_clauses,
     comment_conjuncts,
+    comment_phrases,
     comment_sentences,
     stale_comments,
     ts_barrels,
@@ -3225,7 +3226,9 @@ def _transform_flag_attempt(
     if language in ("ts", "tsx", "js") and resolution.declarations:
         from flag_cleanup import ts_key_mocks
 
-        mocked = ts_key_mocks.refusals(repo_dir, {d.module for d in resolution.declarations})
+        mocked = ts_key_mocks.refusals(
+            repo_dir, {d.module for d in resolution.declarations}, resolution=resolution, accessors=accessors
+        )
         if mocked:
             raise UnsafeRewriteError(
                 f"the {spec.display_name} transform refused flag {flag_key!r}: a test replaces a module "
@@ -3988,6 +3991,7 @@ def _transform_flag_attempt(
     read_folded = read_elsewhere or _folded_a_ts_read(summaries, language, flag_key)
     holders = _key_constant_names(resolution, summaries, (flag_key,)) if ts_tests.covers(language) else frozenset()
     read_left = read_folded and _ts_read_left(paths, summaries, language, flag_key, holders)
+    before_deletion = summaries
     summaries, deleted_tests, branch_test_reasons = _delete_pinned_tests(
         summaries, language, pinned_tests, repo_dir, flag_key, reported=off_branch_rows,
         folded=read_folded and not read_left,
@@ -4020,6 +4024,11 @@ def _transform_flag_attempt(
         # As the deletion: a test file the run left alone is judged once the
         # run has folded a read of the flag and none is left.
         folded=read_folded and not read_left,
+        trimmed={
+            path: titles for path, tests in pinned_tests.items()
+            if (titles := ts_branch_tests.trimmed_titles(tests))
+        },
+        flag_default=flag_default,
     )
 
     # The parameters the bound-entry deletions left unread, where no call can
@@ -4029,6 +4038,11 @@ def _transform_flag_attempt(
     summaries, unread_bindings, dropped_parameters = _drop_unread_parameters(
         summaries, language, unread_bindings, unread_parameters, repo_dir
     )
+    # A helper parameter every call now passes `{}` to, where the test the
+    # deletion took was the last other use (`setFlags(FLAGS_ON)` beside
+    # `createWrapper(url, FLAGS_ON)`). Inside the engine loop the deleted
+    # test still held it. Before the stranded passes, which take the `const`.
+    summaries = _drop_emptied_helpers_after_deletion(before_deletion, summaries, language, repo_dir)
 
     # Delete what the fold stranded, for the same reason and in the same window:
     # Gate 1 must judge, and the customer must see, the bytes that stay on disk.
@@ -4403,6 +4417,26 @@ def _transform_flag_attempt(
         if language in ("ts", "tsx", "js")
         else {}
     )
+    # TypeScript family: position decides, so a comment directly above code
+    # this run deleted goes whole BEFORE any pass rewords comments. A cut there
+    # would leave the comment no longer standing as it was, and the rule below
+    # could then neither take it nor report it.
+    if language in ("ts", "tsx", "js"):
+        summaries, attached_rows, stuck = _leading_comments(
+            summaries,
+            paths,
+            unprocessable,
+            {s.path for s in deleted_files},
+            language,
+            flag_key,
+            repo_dir,
+            bound=engine_bound_reads,
+            entries=entries,
+            remove_only=True,
+        )
+        bindings = bindings + attached_rows
+    else:
+        stuck = {}
     summaries, comment_rows, wrapper_rows = _remove_stale_comments(
         summaries,
         paths,
@@ -4443,6 +4477,7 @@ def _transform_flag_attempt(
         repo_dir,
         bound=engine_bound_reads,
         entries=entries,
+        reported_already=stuck,
     )
     bindings = bindings + leading_rows
 
@@ -5830,6 +5865,29 @@ def _delete_bound_entries(
     return result, tuple(entries), tuple(unread), parameters, frozenset(constructors)
 
 
+def _drop_emptied_helpers_after_deletion(before, summaries, language: str, repo_dir: str) -> list:
+    """Offer each TypeScript-family file the test deletion changed to
+    :func:`flag_cleanup.ts_constant_params.drop_empty_object_params` again,
+    judged against the customer's original text, as the engine loop judged it."""
+    if not ts_tests.covers(language):
+        return summaries
+    changed = {s.path: s.content for s in before}
+    result = []
+    for summary in summaries:
+        if changed.get(summary.path, summary.content) == summary.content:
+            result.append(summary)
+            continue
+        content = ts_constant_params.drop_empty_object_params(
+            summary.original_content, summary.content, _grammar_of(summary.path, language), summary.path, repo_dir
+        )
+        if content == summary.content:
+            result.append(summary)
+            continue
+        Path(summary.path).write_text(content, encoding="utf-8")
+        result.append(Rewrite(summary.path, summary.original_content, content))
+    return result
+
+
 def _drop_unread_parameters(
     summaries,
     language: str,
@@ -5911,6 +5969,8 @@ def _leading_comments(
     *,
     bound: Mapping[str, frozenset[str]] | None = None,
     entries: Iterable[tuple[str, str]] = (),
+    remove_only: bool = False,
+    reported_already: Mapping[str, frozenset[int]] | None = None,
 ) -> tuple[list, tuple[tuple[str, str, str], ...], dict[str, frozenset[int]]]:
     """Deal with the comment directly above each statement or entry this run
     deleted outright (see :func:`flag_cleanup.stale_comments.leading_comments`).
@@ -5924,7 +5984,15 @@ def _leading_comments(
     reported as describing behaviour this run removed (a ``removed-branch
     comment`` row). Also returns, per path, the lines of the comments
     reported, so the flag-state report does not name them twice.
+
+    With ``remove_only``, only the comments that go are dealt with (deleted,
+    with their rows); the rest are left for a later call to report. A comment
+    that goes but cannot be cut cleanly is reported as kept, and the third
+    value is then, per path, the rows of ``original_content`` those comments
+    start on (:attr:`stale_comments.LeadingComment.origin`), which the later
+    call takes as ``reported_already`` and does not report again.
     """
+    reported_already = reported_already or {}
     bound = bound or {}
     entries_of: dict[str, list[str]] = {}
     for relative, text in entries:
@@ -5944,10 +6012,15 @@ def _leading_comments(
         found = stale_comments.leading_comments(
             summary.original_content, summary.content, grammar, flag_key, **facts
         )
-        going = [c for c in found if c.goes] if may_delete else []
+        already = reported_already.get(summary.path, frozenset())
+        # One the first call could not cut out, and so reported as kept, stays
+        # kept: removed now, it would be listed both ways.
+        going = [c for c in found if c.goes and (c.origin < 0 or c.origin not in already)] if may_delete else []
+        stuck = False
         if going:
             after = stale_comments.remove_leading(summary.content, grammar, going)
-            if after is not None:
+            stuck = after is None
+            if not stuck:
                 git_ops.before_writing([summary.path])
                 with open(summary.path, "w", encoding="utf-8", newline="") as handle:
                     handle.write(after)
@@ -5955,9 +6028,23 @@ def _leading_comments(
                 result[index] = summary
                 rows.extend((relative, "removed comment", c.removal.text) for c in going)
                 found = stale_comments.leading_comments(summary.original_content, after, grammar, flag_key, **facts)
-        kept = [c for c in found if not (may_delete and c.goes)]
+        if remove_only:
+            # One that should have gone but could not be cut cleanly is
+            # reported now, as it stands, before a pass rewords it out of
+            # reach of the later call.
+            if stuck:
+                rows.extend(
+                    (relative, stale_comments.REMOVED_BRANCH_KIND, f"{c.removal.line}: {c.text}") for c in going
+                )
+                reported[summary.path] = frozenset(c.origin for c in going)
+            continue
+        # One that should have gone but could not be cut cleanly stays, so
+        # it is reported like any other kept comment, never dropped silently.
+        kept = [c for c in found if stuck or not (may_delete and c.goes) or (c.origin >= 0 and c.origin in already)]
         rows.extend(
-            (relative, stale_comments.REMOVED_BRANCH_KIND, f"{c.removal.line}: {c.text}") for c in kept
+            (relative, stale_comments.REMOVED_BRANCH_KIND, f"{c.removal.line}: {c.text}")
+            for c in kept
+            if c.origin < 0 or c.origin not in already
         )
         if kept:
             reported[summary.path] = frozenset(row for c in kept for row in c.rows)
@@ -6220,6 +6307,19 @@ def _remove_stale_comments(
             rewords = [*rewords, *cut]
             if cut and cut_rows is not None:
                 cut_rows.setdefault(path, set()).update(r.after for r in cut)
+            # A phrase that only points at the flag (`(the `k` flag)`, `Does
+            # not check the `k` flag;`) or at a name the run deleted (`Like
+            # enabled:`), cut out of a sentence that stays.
+            summary = by_path.get(path)
+            gone = (
+                comment_phrases.deleted_names(summary.original_content, after, grammar)
+                if summary is not None and summary.original_content != summary.content
+                else frozenset()
+            )
+            after, phrased, lines = comment_phrases.cut(after, grammar, names, gone)
+            rewords = [*rewords, *phrased]
+            if lines and cut_rows is not None:
+                cut_rows.setdefault(path, set()).update(lines)
         if not removals and not rewords:
             continue
         git_ops.before_writing([path])
@@ -7334,7 +7434,9 @@ def _test_scaffolding(
 ) -> tuple[tuple[str, str, str], ...]:
     """A ``(path, kind, text)`` row for each vacuous negative assertion and
     stale title :func:`flag_cleanup.ts_tests.stale_scaffolding` finds in a
-    test file this run changed; TypeScript family only."""
+    test file this run changed, and each helper named for flags the run took
+    a parameter from (:func:`flag_cleanup.ts_tests.stale_helpers`);
+    TypeScript family only."""
     if not ts_tests.covers(language):
         return ()
     changed = [s for s in summaries if s.original_content != s.content and s.content]
@@ -7370,12 +7472,17 @@ def _test_scaffolding(
         )
         rows.extend((relative, ts_tests.VACUOUS_ASSERTION, text) for text in vacuous)
         rows.extend((relative, ts_tests.STALE_TITLE, title) for title in titles)
+        rows.extend(
+            (relative, ts_tests.STALE_HELPER, helper)
+            for helper in ts_tests.stale_helpers(summary.original_content, summary.content, grammar)
+        )
     return tuple(rows)
 
 
 def _rename_kept_titles(
     summaries, language: str, flag_key: str, kept: str, repo_dir: str,
     premises: dict[str, frozenset[str]] | None = None, folded: bool = False,
+    trimmed: dict[str, frozenset[str]] | None = None, flag_default: ts_tests.FlagDefault | None = None,
 ) -> tuple[list, tuple[tuple[str, str, str], ...]]:
     """Rewrite each changed file's titles that name the kept branch; a
     ``(path, "renamed test", "<old>\\n<new>")`` row for each.
@@ -7386,9 +7493,14 @@ def _rename_kept_titles(
     tests whose premise that the flag is off goes
     (:func:`ts_branch_tests.premise_titles`); a file holding one is renamed
     though the run left it alone once the run ``folded`` a read, as the
-    deletion judges it.
+    deletion judges it. ``trimmed`` holds, by path, the titles of trimmed
+    tests whose "the flag is off" alternative goes
+    (:func:`ts_branch_tests.trimmed_titles`); ``flag_default`` the keys the
+    run knows of, against which a bare "flag" in a kept title is told to be
+    this one (:func:`ts_branch_tests.kept_subject_titles`).
     """
     premises = premises or {}
+    trimmed = trimmed or {}
     if ts_tests.covers(language):
         rename = ts_tests.rename_kept_titles
     elif jvm_test_titles.covers(language):
@@ -7412,7 +7524,17 @@ def _rename_kept_titles(
             return name in snapshots
 
         typescript = rename is ts_tests.rename_kept_titles  # identity: a function
-        extra = {"before": summary.original_content, "premises": own} if typescript else {}
+        extra = {}
+        if typescript:
+            grammar = _grammar_of(summary.path, language)
+            extra = {
+                "before": summary.original_content,
+                "premises": own,
+                "trimmed": trimmed.get(summary.path, frozenset()),
+                "subjects": ts_branch_tests.kept_subject_titles(
+                    summary.original_content, grammar, flag_key, kept, flag_default or ts_tests.FlagDefault()
+                ),
+            }
         content, renamed = rename(
             summary.content, _grammar_of(summary.path, language), flag_key, kept, stored, **extra
         )

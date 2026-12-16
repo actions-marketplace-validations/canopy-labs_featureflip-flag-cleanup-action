@@ -425,6 +425,11 @@ def _factory(function: Node, name: str, specifier: str, resolved: str, state: _S
         callee = node.child_by_field_name("function")
         arguments = node.child_by_field_name("arguments")
         passed = [c for c in arguments.named_children if c.type != "comment"] if arguments else []
+        if callee is not None and callee.type == "await_expression" and node.child_by_field_name("type_arguments"):
+            # `await load<typeof import("./m")>()` parses as `(await load)<…>()`;
+            # it awaits the call all the same.
+            inner = [c for c in callee.named_children if c.type != "comment"]
+            callee = inner[0] if len(inner) == 1 else None
         if loader is not None and callee is not None and callee.type == "identifier" and callee.text == loader:
             if passed:
                 return False
@@ -465,6 +470,10 @@ def _factory(function: Node, name: str, specifier: str, resolved: str, state: _S
     for member in obj.named_children:
         if member.type == "comment":
             continue
+        if _sets_prototype(member):
+            # `{ __proto__: stub }` hides a stand-in where a runner looks
+            # names up through the prototype.
+            return False
         if member.type == "spread_element":
             spreads += 1
             argument = _inward(member.named_children[0]) if member.named_children else None
@@ -515,6 +524,15 @@ def _factory(function: Node, name: str, specifier: str, resolved: str, state: _S
         if len(reads) != 1 + len(loads) or any(n.type != "identifier" for n in reads):
             return False
     return True
+
+
+def _sets_prototype(member: Node) -> bool:
+    """Whether an object member is keyed ``__proto__`` (a name or a string):
+    the literal's prototype, or a member named so."""
+    if member.type == "shorthand_property_identifier":
+        return member.text == b"__proto__"
+    key = member.child_by_field_name("key") or member.child_by_field_name("name")
+    return key is not None and key.type != "computed_property_name" and _key_text(key) == "__proto__"
 
 
 def _stand_in(value: Node | None) -> int | None:

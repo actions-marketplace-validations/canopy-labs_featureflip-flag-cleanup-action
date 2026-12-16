@@ -825,6 +825,7 @@ entries dropped.
 | `key-aliases` | `FEATUREFLIP_KEY_ALIASES` | *(none)* | `featureflip-key=code-key` entries, one per line or comma-separated, for code that spells a flag's key differently from Featureflip (`experimental-agents=experimental.agents`). The removal searches the code for the right-hand spelling; everything else about the flag keeps its Featureflip key. See "Keys spelled differently in your code" below. |
 | `flag-maps` | `FEATUREFLIP_FLAG_MAPS` | *(none)* | TypeScript and JavaScript: comma-separated names of objects whose keys are flag keys (`featureToggles, unleashToggles`), so that `state.featureToggles[KEY]` (or `state.featureToggles.KEY`, for a key that is a plain identifier) is a read of the flag where it is a boolean condition (`if`, `while`, ternary, `!`, `&&`, `||`). Every object with a listed name is treated as the flag map, so use a distinctive name; a write to it refuses the flag. |
 | `workspace-packages` | `FEATUREFLIP_WORKSPACE_PACKAGES` | `off` | TypeScript and JavaScript monorepos: `follow` follows an import of another package of your repository by name (`import { FLAG } from "@acme/flags"`) to that package's source; `off` leaves it `import-unresolved`. Set `follow` only if no bundler, test runner, Babel plugin or loader in your build maps a workspace package to a different implementation than its source. See "Workspace packages" below. Any other value fails the run (exit 2). |
+| `isolated-test-mocks` | `FEATUREFLIP_ISOLATED_TEST_MOCKS` | `false` | TypeScript and JavaScript: `true` declares that each test file runs in a module registry of its own (the Jest and Vitest default) and that no setup file loads your application code under a test's mocks. A test that replaces the module declaring a flag's key constant then refuses the flag only when its own imports, or a setup file's, may reach a read of that constant. On your word, not a proof: a wrong declaration produces wrong removals. See [Declared in another file](#declared-in-another-file). |
 | `ignore` | `FEATUREFLIP_IGNORE` | *(none)* | Comma-separated flag keys to always skip. |
 | `flags` | `FEATUREFLIP_FLAGS` | *(none)* | Comma-separated flag keys this run may propose, as an ALLOWlist — leave unset to consider every candidate. Does not re-propose a flag that already has a pull request — to re-run against one whose pull request is already open or closed, comment `@featureflip-cleanup rerun` on it instead, see [Re-run a removal from a comment](#re-run-a-removal-from-a-comment). `ignore` wins when a key is in both. |
 | `base-branch` | `FEATUREFLIP_BASE_BRANCH` | the repository's default branch | Base branch each removal PR targets. Unset means "look it up" — see below. In the archive modes, the only branch a removal's merge counts on: give them the same value as the cleanup workflow. |
@@ -6623,6 +6624,34 @@ resolves such a bare alias to the function's file, name the module in a mock
 or keep the alias out of the tests. When a mocked function loses an option this way, the
 same proof applies to removing that option.
 
+A mock that cannot stand in for the function or component is not counted as a
+mock of it at all, wherever it is and whichever module on the way it replaces
+(a barrel the test imports through, say): a `vi.mock` or `jest.mock` (or
+`doMock`) given an inline factory that names none of the names the function
+goes by (no key, shorthand, method or getter) and hands out nothing but the
+module's own original (`vi.mock('./lib', async (importOriginal) => ({
+...(await importOriginal()), useFlag: () => false }))`, or
+`vi.mock('./lib', () => ({ useFlag: () => true }))`). Where such a mock is in
+effect the function is the real one, or it is missing and every call or
+render of it throws whatever it is passed. A mock without a factory, with an
+options object, with a factory passed by name, with any other spread, a
+computed key or a `__proto__` key still counts. So does every such mock
+unless every reference to a replaced module, in every TypeScript or JavaScript
+file of the repository, is one that cannot hold the module's object, which a
+factory makes plain and writable: a named import or re-export (not of
+`default`), a type-only import or type position, a side-effect import,
+`export * from`, the runner's own mock calls, the original loaded inside a
+factory and only spread there, and a namespace import (`import * as lib`)
+used only to read a member other than `default` (by name, or by a string
+literal in brackets), spread, name its type, or spy on a member named by a
+literal other than the function's. Anything else, such as a default import,
+`require`, an `import("./lib")` whatever follows it, or an
+`import.meta.glob` or `require.context` covering the module's directory,
+keeps the mock counted. So does a `require` or `import()` whose specifier is
+not a literal in the replaced module's package, or in a package that one
+imports by a relative path, through a `paths` mapping or runner alias, or by
+name through a shared workspace.
+
 When the value the fold wrote was the last thing setting an option, the
 option goes from the function too. `useRole(id, { enabled: true })` becoming
 `useRole(id)` leaves `{ enabled = true }: { enabled?: boolean } = {}` with no
@@ -6664,7 +6693,13 @@ count); every call passes `{}`, a name that is bound only to `{}` (`const ON =
 it as a stranded local), or, with the `= {}` default, nothing; and every
 read of the parameter is a whole JSX attribute value or the last argument of
 a call to a function declared once in the same file whose parameter defaults to
-`{}` (the argument is then left out). A shared name, or a forwarded read inside
+`{}` (the argument is then left out). An argument that is `{}` under a wrapper
+that changes only its type (`{} as Partial<Flags>`, `{} satisfies Flags`,
+`({})`, `{}!`) counts as `{}`, as long as the helper had no such wrapped `{}`
+argument before the run, read at the parameter's own place in the original
+declaration: one the customer wrote is theirs, so then the parameter stays. When the parameter was the last one on a line of
+its own, the list it leaves with one element goes back on one line where it
+fits, as for the other removals above (`(component: ReactElement) =>`). The parameter's name written in the signature only as a string or a property name (`Parameters<typeof Provider>[0]['flags']`) does not keep it. A helper is judged again once the tests about the removed branch are deleted, so a use of the name in a deleted test (`setFlags(FLAGS_ON)`) no longer keeps it. A shared name, or a forwarded read inside
 a function the helper builds, goes only on the proof below. A
 single read outside any nested function goes as it is. Several reads, or a
 read inside a function the helper builds (a `wrapper: ({ children }) => …`
@@ -6908,7 +6943,32 @@ element is there. What happens next:
   `vi.fn()`, `userEvent.setup()`); when it might (`new QueryClient()`), the
   test is not cut. In a file whose module mock returns a literal, only a
   part that pins the removed value itself is cut. The pull request lists the
-  test with "only the part that ran the removed branch was cut". What the
+  test with "only the part that ran the removed branch was cut". A call just
+  before the cut part goes with it when the kept part starts by replacing
+  everything that call set: both set the whole answer of the same mock
+  (`mockReturnValue`, `mockImplementation`, `mockResolvedValue`,
+  `mockRejectedValue` on the same receiver, or a helper of the same file
+  whose body is only that, as in `mockPlan('Team')` … `unmount()`, then
+  `mockPlan('Solo')` …). Every other call stays, since it may set something
+  the kept part still relies on: a keyed or merged write (`vi.stubEnv`,
+  `setQueryData`, a store's `setState`), a queued answer
+  (`mockReturnValueOnce`), a mock server's handlers, a call whose result is
+  bound, or one whose removal would leave a local unused. Its arguments
+  run with it, so each must write nothing either: a literal, a call to a
+  function of the same file (a `function`, or a `const` never reassigned)
+  whose parameter defaults and returned value are built from those, or a
+  call you listed in `side-effect-free-calls` that the file does not define
+  itself. Spreading counts only for a literal, or a `const` bound to one. A factory from another file
+  may count a sequence or fill a store the kept part reads, so it keeps the
+  call until you list it. The test is then cut as if the call were not there. When the title says this flag is off
+  as one alternative (`hides the button when the flag is off or a single
+  environment exists`, or the same written as one `snake_case` identifier),
+  that alternative goes from it (`hides the button when a single environment
+  exists`) and the rename is listed; when what follows "or" may be the
+  test's own verb (`returns null when the flag is off or renders the
+  table`, `… or renders list`), the title is left; a word ending in "s"
+  counts as a case only before a verb such as `is`, `are`, `exist` or
+  `lack` (`… or plans exist` goes). What the
   component itself does to shared state while rendering can't be seen, and
   an unproven cut can change timing (a kept part that relied on data the cut
   part waited for): a kept part that depends on either fails, and the test
@@ -7007,11 +7067,18 @@ cannot be seen), and the file's mock factories. Any other boolean-like value
 there, an object spread, a name bound to an object or boolean, or a call or
 attribute named for flags that carries more than this flag's pin, keeps the
 title. A test with no stripped pin keeps its title too. `only when the flag
-is on` and `when its flag is on` count as the same phrase. Where the test's own
+is on`, `when its flag is on` and `when flag on` count as the same phrase
+(only "flag" may lose its article: `with toggle on` may be a switch on the
+page), and
+a title written as one `snake_case` identifier is read with `_` as the space
+(`nav_entry_shown_when_flag_on` becomes `nav_entry_shown`; a camelCase one is
+left, since its words could not be written back as they were). Where the test's own
 code names flags in other ways (it renders a page about a flag, say), "the
 flag" could be one of those, so the title is kept unless a `describe` around
-the test names the key, or "its flag" follows a word of the key
-(`shows the checkout card only when its flag is on`).
+the test names the key, "its flag" follows a word of the key
+(`shows the checkout card only when its flag is on`), or the test's
+`describe` sets this flag and no other, the same evidence on which a test
+saying "the flag is off" is deleted.
 
 A kept test can say the removed state too. A test that never set the flag
 ran its removed default, and its title may say so (`shows the section when
@@ -7062,7 +7129,16 @@ branch":
   group ("redirects to the settings page while the flag is off"), or that
   holds such an assertion. A title that only mentions flags as the subject of
   the product ("should filter flags by name"), or names another flag
-  (`web-other-flag`, `dead-flag`), is not listed.
+  (`web-other-flag`, `dead-flag`), is not listed;
+* a helper of the test file named for flags (`renderWithFlag`,
+  `renderWithGates`) that the run took a parameter or option from, and that
+  has nothing left that may still carry one (a parameter or option named
+  for flags, a bag such as `overrides` or `options`, or any option of a
+  helper whose name is plural): it no longer takes the flag its name speaks
+  of. `renderGate({ plan })` is listed; `renderWithFlags({ darkMode })` is
+  not. It is listed as it is now called
+  (`renderWithFlag()`, `renderWithGates(ui)`); no new name can be chosen for
+  it safely, so it is not renamed.
 
 Java and Kotlin titles go the same way, with the same shapes: `@DisplayName("…")`,
 a Kotlin function named in backticks, and a Kotest, Spek or minutest
@@ -7682,10 +7758,49 @@ naming the call): `vi.mock("./keys", () => ({ K: "other" }))`, the same with
 `jest.setMock`, a mock of a specifier that is not a literal, and a mock with no
 factory that loads a `__mocks__` file beside the module. Under such a test the
 read sees another key, so folding it as this flag's would change what the test
-exercises. This holds for a test that never reaches the read too: whether a
-mock acts only in its own test file depends on how your runner is configured,
-which cannot be proven from the repository alone. A mock with no factory and
-no `__mocks__` file keeps the constant's value and changes nothing.
+exercises. By default this holds for a test that never reaches the read too:
+whether a mock acts only in its own test file depends on how your runner is
+configured, which cannot be proven from the repository alone. A mock with no
+factory and no `__mocks__` file keeps the constant's value and changes nothing.
+
+**When your tests are isolated, you can say so** with `isolated-test-mocks:
+true`. You then declare that each test file runs in a module registry of its
+own (the Jest and Vitest default: no `isolate: false`, no `--no-isolate`, no
+shared-registry pool), that no test file is loaded by another file, and that
+your setup files do not load application code under a test's mocks. A key
+module's mock then refuses the flag only when the test file holding it may
+reach a file reading one of the flag's key constants:
+
+```yaml
+with:
+  isolated-test-mocks: true
+```
+
+Reach is still worked out from the repository, and fails closed: the test
+file's imports are followed through files of your repository (aliases, a
+`__mocks__` file beside a module it loads, `requireActual`/`importActual` and
+literal `import()` included), and an import this cannot resolve, a computed
+one, `import.meta.glob` and `require.context` count as reaching. A file
+spelling one of the constant's names (and its object's or enum's, for a
+member such as `FLAGS.x`) counts as reading it, and so does the declaring
+module when it holds a flag read or spells the name again. Setup files are not
+excused: when any setup file's imports may reach such a read, when the setup
+files cannot be read from your runner config, or when a config loads another
+module of your repository that names one, every mock counts as before. So does
+a mock in a file that is not named as a test (`*.test.*`, `*.spec.*` or under
+`__tests__`), in a setup file or a module one loads, in any file under a
+`__mocks__` directory, in a test file another file may load (an import of it,
+an import no resolver reads whose last segment names it, a runner alias whose
+target names it, an `import.meta.glob` or `require.context` that may match it
+or whose pattern goes through an alias, or a load by a computed specifier in
+another test file or a module only tests load), and any mock where a runner config
+may spell one shared registry (any `isolate` option not written as a literal
+`true`, `--no-isolate`, `--isolate=false`, Mocha, `bun test`), whatever the
+input says. **This is your word, not a
+proof.** If a test file's mocks can act in another test's registry (a shared
+registry the Action does not see, a test file loaded by a computed import, a
+setup file that loads application code), a read that test reaches is folded as
+if the mock were not there, and the removal is wrong.
 
 A TypeScript or JavaScript key constant imported through a barrel, by
 `import { NAME }` or by a destructuring `const { NAME } = require("./barrel")`
@@ -12665,32 +12780,49 @@ means no PR.
   reworded comment, before and after, and the file is parsed again afterwards:
   its code must be exactly what it was.
 
+  **In TypeScript and JavaScript, a phrase that only points at the flag is cut
+  from a sentence that stays.** Three shapes, each listed as a reworded comment:
+
+  - a parenthetical holding the key and nothing else but `the`, `flag`,
+    `gate`, `feature`, `release` or `toggle`: ``The caller decides whether to
+    show the section (the `k` flag).`` becomes `The caller decides whether to
+    show the section.` One that opens a line moves the full stop after it up to
+    the line above. Not after a pronoun, a verb of reading or a preposition
+    (``reads it (the `k` flag)``, ``does not check (the `k` flag)``, where it
+    is what the sentence is about);
+  - a clause before a `;` that starts a sentence and only says the code does
+    not read the flag (`does not check`, `doesn't read`, `never consults`, …,
+    then the key and those words): ``Does not check the `k` flag; it is driven
+    by the plan.`` becomes `It is driven by the plan.`;
+  - a `Like <name>:` lead-in starting a sentence, where `<name>` was declared in
+    the file and the run deleted every use of it: `// Like checkoutEnabled: an
+    armed order keeps its settings.` becomes `// An armed order keeps its
+    settings.`
+
+  None of the three is cut from a comment that describes the flag's state
+  (`while the release flag is on`): what was left would read as still true,
+  so the comment stays listed with the others that do. The first word left is
+  capitalised when it is a plain lowercase word, kept
+  as it is when it already opens a sentence (a capital, a backtick, a quote),
+  and anything else (a code word such as `useRole()`, `plan.tier`, or a name
+  the file declares or imports, such as `render`) leaves the comment as it
+  was. Afterwards the comment must name neither the key nor a name the run
+  deleted (spelled as code, or in backticks: a deleted local such as `on` is
+  too common a word to count bare),
+  brackets and quotes must pair up and no line may be left empty, and the rules
+  of the list above hold too: lines of its own, no tool directive, nothing cut
+  while the key is still read, and the file parsed again. Every other comment
+  naming the flag beside other facts stays, listed for you to reword.
+
   **A comment directly above the flag's own read, a variable holding it, or
   its registry entry goes with it**, whatever it says, once the run deletes
   that line: the comment explained a line that is gone. Directly above means
   an own-line comment with no blank line between. Below a read or a variable
   there must be a blank line, the end of the block or the end of the file,
-  or the comment may describe the next statement too. Unless, in TypeScript
-  and JavaScript, the comment names what the deleted statement declared: it
-  spells a name the statement declares (not one it only reads), whole, or the flag key's words
-  as a run (`environment compare` for `web-environment-compare`), and it
-  spells nothing the next statement is called and speaks of one thing, and the
-  comment is exactly one plain sentence: it starts with a capital letter or the
-  declared name, and holds none of `@ # = : ; /`, `&`, a comma, a dash, a bare `and`, `or`,
-  `plus`, `then`, `with` or `followed` (a parenthesised issue number is set aside first).
-  A registry entry's comment may run to several sentences, and say `and`, when every
-  sentence names the entry's key words and none names another key of the table
-  or speaks of several things. Any other
-  comment stays and is listed. A word
-  the two merely share is not a name, and a comment that lists things (a colon
-  before a list, `then`, a comma before `and`), speaks of several (`both`,
-  `these`, `flags`) or reads as a heading is kept. A comment with a tool
-  directive on any of its lines (`eslint-…`, `global`, `exported`, `v8 ignore`,
-  `istanbul`, `prettier-ignore`, a webpack magic comment …) is always kept. Registry entries sit on
+  or the comment may describe the next statement too. Registry entries sit on
   adjacent lines, so an entry's comment also goes when the next entry has a
   comment of its own. When the next entry follows without one, the comment
-  may be about both, so it is kept and listed, unless it passes the same
-  test against the two entries' keys. Each removed comment appears
+  may be about both, so it is kept and listed. Each removed comment appears
   in full in the pull request. A comment above any other statement the run
   deletes is kept and listed, unless it describes the flag's state ("while
   the flag is off") or is a paragraph of its own: a plain comment (not a doc
@@ -12706,7 +12838,7 @@ means no PR.
   only with the flag's own read, variable or entry, which is what it
   documented; above any other statement it is kept. Tool directives
   (`eslint-disable`, `noqa`, `NOSONAR`, …) and comments naming the flag are
-  never removed this way (a directive for the line below it has a rule of its
+  never removed this way (TypeScript and JavaScript differ, below) (a directive for the line below it has a rule of its
   own, in the next paragraph), and nothing is removed while the flag is still read
   in that language and directory. In Python and Ruby, a comment above the read
   goes too. A block ends in Python when the next line is code indented less
@@ -12716,6 +12848,41 @@ means no PR.
   (`frozen_string_literal`), or any line starting `tool:` (`pylint:`,
   `rubocop:`, `type:`, `isort:`, …) keeps the whole group, as does a group on
   the first two lines of a Python or Ruby file.
+
+  **In TypeScript and JavaScript, position decides.** A comment directly above
+  any statement or registry entry the run deletes whole goes with it, whatever
+  it says (the flag's key included) and whatever follows it: it sat there to
+  explain that code. That holds when the line below was rewritten too (an
+  `if` on the deleted binding unwrapped, a read replaced by its value), as
+  long as the statement is provably gone. Only a declaration (a variable, a
+  class field, or the export of one) can be: every name it binds must be
+  spelled nowhere in the code afterwards, and, unless it bound the flag's own
+  read, nothing else in the file may have read it (one simplified or inlined
+  into the line below was not deleted, and its comment now belongs there). An
+  assignment, a call, or a declaration whose read became a literal (`export
+  const ON = true`) keeps its comment. This is decided before any comment is reworded, so a
+  comment one of the passes below would cut goes whole all the same. It stays,
+  and is listed, only when it names something still left: an identifier the
+  file still declares (a variable, function, class, interface or type and
+  their members, an enum member, a parameter, a `for … of` binding or an
+  import), or one in the code now directly below it.
+  A name counts when the comment spells it as code: whole, with a capital
+  inside it, a digit, `_` or `$` (`ownershipEnabled`, `MAX_SEATS`), whole and
+  capitalised exactly as declared (`Banner`), or, for a lowercase name that
+  reads as a plain word (`environment`, `serve`), in backticks, called
+  (`serve()`) or read from (`environment.id`). Another flag's key in the text,
+  or as the key of the entry below, is not a name. A comment that also
+  introduced the next line can go this way; that is the trade for never
+  leaving one above code it no longer describes. Never taken: a comment with a
+  tool directive on any of its lines or a line opening on a tool's name
+  (`eslint-…`, `global`, `exported`, `v8 ignore`, `istanbul`, `prettier`, a
+  webpack magic comment, `@jsx`, `@license`, …), a comment on the first line
+  of the file, a licence or legal comment anywhere (`/*! … */`, `Copyright`,
+  `License`, `SPDX`; listed instead), a doc comment (`/** … */`) that now
+  documents a declaration that stays, and one that would be all that is left
+  in its block. One that should go but cannot be cut out cleanly stays and is
+  listed. Nothing is removed while the flag is still read in that language and
+  directory.
 
   **A tool directive for the line below it goes with that line.** A
   directive that applies only to the line or statement directly below its own

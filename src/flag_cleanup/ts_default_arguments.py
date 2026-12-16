@@ -84,6 +84,7 @@ the all-or-nothing rollback covers them.
 from __future__ import annotations
 
 import difflib
+import os
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -953,13 +954,46 @@ class _Resolver:
                         # A computed specifier could name any module.
                         if _runner_mocker(function, root):
                             mocked = True
-                    elif target in callee.modules:
+                    elif target in callee.modules and not (
+                        _cannot_stand_in(verb, passed, callee.names) and not self._module_object_escapes(callee)
+                    ):
                         mocked = True
                 if verb == "spyOn" and len(passed) > 1 and not _spies_on_a_global(passed[0], root):
                     named = config.plain_string(passed[1])
                     if named is None or named in callee.names:
                         return mocked, True
         return mocked, False
+
+    def _module_object_escapes(self, callee: _Callee) -> bool:
+        """Whether some reference to a module on the callee's import chain
+        could hold its object: a factory's object is a plain, writable one,
+        and a test holding it (``import lib from``, ``require``,
+        ``import("./lib").then(…)``) could put a stand-in in the callee's
+        place. Every reference in the checkout must be on the whitelist of
+        :func:`flag_cleanup.ts_chain_references.only_named`."""
+        from flag_cleanup import ts_chain_references
+
+        key = ("escapes", callee.modules, callee.names)
+        if key in self.mocks:
+            return self.mocks[key]
+        if self.repo_dir is None:
+            escapes = True
+        else:
+            aliases: list = []
+            memo = source_index.transform_memo("ts_default_arguments.resolved")
+
+            def resolve(path: str, specifier: str) -> tuple[bool, str | None]:
+                key = (self.repo_dir, os.path.dirname(path), specifier)
+                if memo is not None and key in memo:
+                    return memo[key]
+                found = self._resolve_text(path, specifier, aliases)
+                if memo is not None:
+                    memo[key] = found
+                return found
+
+            escapes = not ts_chain_references.only_named(self.repo_dir, callee.modules, callee.names, resolve)
+        self.mocks[key] = escapes
+        return escapes
 
     def _chain_kept(self, callee: _Callee) -> bool:
         """Whether every runner config that could remap a module only spells
@@ -996,13 +1030,25 @@ class _Resolver:
         specifier = _module_specifier(argument)
         if specifier is None:
             return True, None
+        return self._resolve_text(path, specifier)
+
+    def _resolve_text(self, path: str, specifier: str, aliases: list | None = None) -> tuple[bool, str | None]:
+        """As :meth:`_resolve_mocked`, for a specifier's text. ``aliases``,
+        when given, holds the alias state once read, for a caller resolving
+        many."""
         target = cross_file_ts.resolve_specifier(path, specifier, self.repo_dir, solution=True)
         if target is None and self.repo_dir is not None and not specifier.startswith((".", "/")):
             # A file no tsconfig project includes (`tests/setup.ts`) resolves
             # `@/…` only through the runner's alias, as its mock does.
             from flag_cleanup import ts_table_importers
 
-            mapped = ts_table_importers._alias_files(specifier, ts_table_importers._alias_state(self.repo_dir), {})
+            if aliases is None:
+                state = ts_table_importers._alias_state(self.repo_dir)
+            else:
+                if not aliases:
+                    aliases.append(ts_table_importers._alias_state(self.repo_dir))
+                state = aliases[0]
+            mapped = ts_table_importers._alias_files(specifier, state, {})
             if mapped is None or len(set(mapped)) > 1:
                 return True, None  # where it lands cannot be told: any module
             target = mapped[0] if mapped else None
@@ -1025,6 +1071,36 @@ class _Resolver:
                         path = str(listed.path)
                         self._scanned.append((path, text, _grammar(path)))
         return self._scanned
+
+
+def _cannot_stand_in(verb: str | None, passed: list[Node], names: frozenset[str]) -> bool:
+    """Whether a ``mock``/``doMock`` of a module on a callee's import chain
+    provably leaves every name the callee goes by alone: its one other
+    argument is an inline factory that names none of them (no key, shorthand,
+    method or getter) and spreads nothing but the module's own original.
+
+    Wherever that mock is in effect, the callee is then the real one (handed
+    out by the spread original) or missing, and a render or call of a missing
+    export throws whatever it is passed. Either way no stand-in exists to
+    record, or read, what the call or element hands it, so the mock cannot
+    tell a left-out argument from one passed. No factory (the runner's
+    automock or a ``__mocks__`` file), an options object, a factory handed in
+    by name, any other spread, a computed key and ``this`` all count as a mock
+    as before. Which file the mock is in does not matter. The caller also
+    asks :meth:`_Resolver._module_object_escapes`: the proof holds only while
+    no file can write to the factory's object."""
+    from flag_cleanup import ts_mock_callee
+
+    if verb not in ("mock", "doMock") or len(passed) != 2:
+        return False
+    specifier = ts_mock_callee._mocked_specifier(passed[0])
+    if specifier is None:
+        return False
+    for name in names:
+        state = ts_mock_callee._State()
+        if not ts_mock_callee._factory(passed[1], name, specifier, "", state) or state.keys:
+            return False
+    return True
 
 
 #: What a file must spell before :meth:`_Resolver._scan` keeps it.

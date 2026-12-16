@@ -162,6 +162,15 @@ commands:
           source. Set it only if no bundler, test runner, Babel plugin or
           loader in your build maps a workspace package to a different
           implementation than its source (see README, "Workspace packages").
+      isolated-test-mocks:
+        type: boolean
+        default: false
+        description: >-
+          TypeScript and JavaScript only. Declares that each test file runs in
+          a module registry of its own, that no test file is loaded by another
+          file, and that no setup file loads your application code under a
+          test's mocks, so a test mocking a key constant's module refuses the flag only when its own imports (or a
+          setup file's) may reach a read. On your word, not a proof.
       flag-maps:
         type: string
         default: ""
@@ -359,6 +368,7 @@ commands:
             export FEATUREFLIP_KEY_ALIASES="<< parameters.key-aliases >>"
             export FEATUREFLIP_FLAG_MAPS="<< parameters.flag-maps >>"
             export FEATUREFLIP_WORKSPACE_PACKAGES="<< parameters.workspace-packages >>"
+            export FEATUREFLIP_ISOLATED_TEST_MOCKS="<< parameters.isolated-test-mocks >>"
             export FEATUREFLIP_DIRECTORIES="<< parameters.directories >>"
             export FEATUREFLIP_IGNORE="<< parameters.ignore >>"
             export FEATUREFLIP_FLAGS="<< parameters.flags >>"
@@ -398,6 +408,7 @@ commands:
               -e FEATUREFLIP_KEY_ALIASES \
               -e FEATUREFLIP_FLAG_MAPS \
               -e FEATUREFLIP_WORKSPACE_PACKAGES \
+              -e FEATUREFLIP_ISOLATED_TEST_MOCKS \
               -e FEATUREFLIP_DIRECTORIES \
               -e FEATUREFLIP_IGNORE \
               -e FEATUREFLIP_FLAGS \

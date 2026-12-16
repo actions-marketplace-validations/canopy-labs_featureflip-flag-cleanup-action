@@ -481,6 +481,8 @@ def rename_kept_titles(
     has_stored_snapshot: Callable[[], bool] | bool = False,
     before: str | None = None,
     premises: frozenset[str] = frozenset(),
+    subjects: frozenset[str] = frozenset(),
+    trimmed: frozenset[str] = frozenset(),
 ) -> tuple[str, list[tuple[str, str]]]:
     """``source`` with the flag's condition dropped from every title naming the
     KEPT branch, and ``(old, new)`` for each title it rewrote.
@@ -511,6 +513,11 @@ def rename_kept_titles(
     assert only what the kept branch does too, whose title says this flag is
     off (:class:`~flag_cleanup.ts_branch_tests.PremiseTest`): each loses
     that clause (:func:`reworded_premise`) when no other test has its title.
+
+    ``subjects`` are titles whose bare "flag" is this flag on its group's
+    evidence (:func:`_pinned_titles`). ``trimmed`` are titles of tests that
+    lost the part running the removed branch and whose title says this flag
+    is off: each loses that alternative (:func:`reworded_trimmed`).
     """
     # Stored snapshots and screenshots are keyed by the full test name, so a
     # rename orphans them wherever the assertion sits (a helper, an
@@ -535,7 +542,7 @@ def rename_kept_titles(
     # (except across describe titles that contain spaces, which this accepts), so a rename is refused when its new
     # title could equal any other title here, existing or already produced.
     patterns = _title_patterns(root, data)
-    pinned_titles = _pinned_titles(before, language, flag_key, kept) if before else frozenset()
+    pinned_titles = _pinned_titles(before, language, flag_key, kept, subjects) if before else frozenset()
     after_counts = Counter(title for _n, _c, title in titled)
     for node, _callee, title in titled:
         arguments = node.child_by_field_name("arguments")
@@ -548,6 +555,8 @@ def rename_kept_titles(
             new = reworded_pinned_title(title, flag_key, kept)
         if new is None and raw == title and title in premises and after_counts[title] == 1:
             new = reworded_premise(title, flag_key, kept)
+        if new is None and raw == title and title in trimmed and after_counts[title] == 1:
+            new = reworded_trimmed(title, flag_key, kept)
         if new is None:
             continue
         if not checked:
@@ -903,13 +912,47 @@ def _ancestors(node: Node, stop: Node):
 
 
 def _pinned_clause(kept: str) -> re.Pattern[str]:
-    noun = r"(?P<noun>flag|feature|toggle|gate)"
+    """``when the flag is on``, ``even with the gate on``: a flag noun in the
+    KEPT state, ending the title. For ``flag`` the article may be left out
+    (``when flag on``), as a title written as one identifier always leaves it
+    out (``…_when_flag_on``, read through :func:`_snake_words`). ``toggle``,
+    ``feature`` and ``gate`` keep it: bare, they are as likely a control on
+    the page (``with toggle on``)."""
+    noun = r"(?:(?P<article>the|its)\s+(?P<noun>flag|feature|toggle|gate)|(?P<bare>flag))"
     state = rf"(?:{_STATES[kept]})"
     return re.compile(
-        rf"(?:\s*[,—–-])?\s+(?:even\s+|only\s+)?(?:with|when|while)\s+(?P<article>the|its)\s+{noun}"
+        rf"(?:\s*[,—–-])?\s+(?:even\s+|only\s+)?(?:with|when|while)\s+{noun}"
         rf"(?:\s+(?:is|are))?\s+{state}(?:\s*\((?:by\s+)?default\))?(?=[\s.]*$)",
         re.IGNORECASE,
     )
+
+
+#: A title written as one snake_case identifier: two or more words joined by
+#: ``_``. Its words are what the title patterns read (``when_flag_on`` is
+#: ``when flag on``), and a reworded title is written back with ``_``.
+_SNAKE = re.compile(r"[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+")
+_SNAKE_RESULT = re.compile(r"[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*")
+
+
+def _snake_words(title: str) -> str | None:
+    """``title`` with each ``_`` read as a space, when it is one snake_case
+    identifier; ``None`` otherwise. A camelCase or kebab-case title is not
+    read this way: its words cannot be written back as they were."""
+    return title.replace("_", " ") if _SNAKE.fullmatch(title) else None
+
+
+def _through_words(title: str, reword: Callable[[str], str | None]) -> str | None:
+    """``reword(title)``, or, for a snake_case title, ``reword`` of its words
+    with the result joined by ``_`` again; ``None`` when ``reword`` declines
+    or leaves something that is not one identifier."""
+    words = _snake_words(title)
+    if words is None:
+        return reword(title)
+    new = reword(words)
+    if new is None:
+        return None
+    joined = "_".join(new.split())
+    return joined if _SNAKE_RESULT.fullmatch(joined) else None
 
 
 _AMBIGUOUS = object()
@@ -1069,10 +1112,15 @@ def _is_group(node: Node, data: bytes) -> bool:
     return any(p in ("describe", "fdescribe", "xdescribe", "suite") for p in parts) and parts[-1] != "configure"
 
 
-def _pinned_titles(before: str, language: str, flag_key: str, kept: str) -> frozenset[str]:
+def _pinned_titles(
+    before: str, language: str, flag_key: str, kept: str, subjects: frozenset[str] = frozenset()
+) -> frozenset[str]:
     """Titles of the tests in ``before`` that pinned THIS flag to ``kept`` and
     nothing else that could set state, and whose code never spells the title's
-    subject.
+    subject, unless the title says which flag it is (:func:`_says_which`) or
+    is one of ``subjects``: titles whose test's group sets this flag and no
+    other, so its bare "flag" is this one (see
+    :func:`~flag_cleanup.ts_branch_tests.kept_subject_titles`).
 
     The whitelist covers the COMPLETE scope that can set state for the test:
     its callback, the ``.each`` rows, every enclosing hook (any callee ending
@@ -1093,7 +1141,8 @@ def _pinned_titles(before: str, language: str, flag_key: str, kept: str) -> froz
     clause = _pinned_clause(kept)
     found = set()
     for node, callee_text, title in titled:
-        match = clause.search(title)
+        words = _snake_words(title) or title
+        match = clause.search(words)
         if counts[title] != 1 or match is None or "describe" in callee_text.split(".")[0]:
             continue
         # A nested test is its own test: only an innermost one has a body.
@@ -1185,8 +1234,11 @@ def _pinned_titles(before: str, language: str, flag_key: str, kept: str) -> froz
                     spell_skip.add(inner.id)
                 elif inner.type == "pair" and _keyed_by(inner, data, flag_key):
                     spell_skip.add(inner.id)
-        noun = match.group("noun").lower()
-        if not _says_which(title[: match.start()], match.group("article"), node, data, flag_key) and any(
+        noun = (match.group("noun") or match.group("bare")).lower()
+        if (
+            title not in subjects
+            and not _says_which(words[: match.start()], match.group("article") or "", node, data, flag_key)
+        ) and any(
             _spells(scope, data, noun, spell_skip) for scope in [*strict, *helpers]
         ):
             continue
@@ -1243,6 +1295,84 @@ def reworded_premise(title: str, flag_key: str, kept: str) -> str | None:
     return new
 
 
+def reworded_trimmed(title: str, flag_key: str, kept: str) -> str | None:
+    """``title`` without the alternative saying the flag is in the REMOVED
+    state, or ``None``.
+
+    For a test that ran both branches and lost the part that ran the removed
+    one (:class:`~flag_cleanup.ts_branch_tests.TrimmedTest`): "hides the
+    button when the flag is off or a single environment exists" names two
+    cases, and only the second is still tested. The alternative goes:
+    ``when REF is STATE or Y`` becomes ``when Y``, and ``when Y or REF is
+    STATE`` becomes ``when Y``; ``is`` may be left out (``when flag off``).
+    The subject is this flag's key, or a flag noun with ``the``/``its``/
+    ``this`` or none, which the decision has already pinned to this flag. A
+    snake_case title is read with ``_`` as the space. The result is held to
+    :func:`reworded_premise`'s bar.
+    """
+    return _through_words(title, lambda words: _reworded_trimmed_words(words, flag_key, kept))
+
+
+#: What may follow a plural or singular noun to make a case of "when"
+#: (`plans exist`, `status is pending`). After any other word, a word ending
+#: in "s" is read as the test's verb. `missing` counts only ending the title
+#: (`envs missing`): `shows missing badge` is a verb and its object.
+_STATE_VERBS = (
+    r"(?:(?:is|are|was|were|has|have|had|exist|exists|existed|lack|lacks|lacked|remain|remains"
+    r"|fail|fails|failed|match|matches|differ|differs)\b|missing(?=[\s.]*$))"
+)
+
+#: Words that open a main clause rather than a condition after "when … or".
+_CLAUSE_OPENERS = r"(?:should|will|would|can|could|must|may|does|do|did|then|also|still|and|but)"
+
+
+def _reworded_trimmed_words(title: str, flag_key: str, kept: str) -> str | None:
+    removed_literal = "true" if kept == "false" else "false"
+    if "\n" in title or _HEDGES.search(title):
+        return None
+    key = rf"(?<![A-Za-z0-9_-]){re.escape(flag_key)}(?![A-Za-z0-9_-])"
+    noun = r"(?:flag|feature|toggle|gate)"
+    ref = rf"(?:(?:(?:the|its|this)\s+)?{noun}|(?:the\s+)?(?:{noun}\s+)?{key}(?:\s+{noun})?)"
+    state = rf"(?:{_STATES[removed_literal]})"
+    conj = r"(?:when|while|if|once)"
+    being = r"(?:(?:is|are)\s+)?"
+    # Either state: "when the flag is off or on" leaves no case behind.
+    either = rf"(?:{_STATES['true']}|{_STATES['false']})"
+    flags = re.IGNORECASE
+    shapes = [
+        # `X when REF is STATE or Y` → `X when Y`.
+        # What follows "or" must read as a condition. A word that opens a main
+        # clause (`should`, `then`) is the test's verb, and so is a word
+        # ending in "s" unless a copula or state verb follows it (`plans
+        # exist`, `status is pending`, `envs missing`): `renders the table`,
+        # `renders list`, `shows empty state` are not cases of "when".
+        (
+            re.compile(
+                rf"\b({conj})\s+{ref}\s+{being}{state}\s*,?\s+or\s+(?!{being}{either}\b)"
+                rf"(?!{_CLAUSE_OPENERS}\b)"
+                rf"(?!(?!(?:this|its|his|less|unless)\b)[A-Za-z]+s\b(?!\s+{_STATE_VERBS}))",
+                flags,
+            ),
+            r"\1 ",
+        ),
+        # `X when Y or REF is STATE` → `X when Y`.
+        (re.compile(rf"\s*,?\s+or\s+{ref}\s+{being}{state}(?=[\s.]*$)", flags), ""),
+    ]
+    new = _drop_kept_clause(title, shapes)
+    if (
+        new is None
+        or not new.strip()
+        or _DANGLING.search(new)
+        or _QUALIFIERS.search(new)
+        or _DANGLING_PUNCTUATION.search(new)
+        or _removed_state_pattern(flag_key, removed_literal).search(new)
+        or re.search(rf"\b{noun}\s+{being}{either}\b", new, flags)
+        or new.count("\\") != title.count("\\")
+    ):
+        return None
+    return new
+
+
 def _says_which(head: str, article: str, node: Node, data: bytes, flag_key: str) -> bool:
     """Whether a pinned test's "the flag" / "its flag" is this flag on the
     title's own evidence, though its code spells the noun (a flag the page
@@ -1266,8 +1396,13 @@ def reworded_pinned_title(title: str, flag_key: str, kept: str) -> str | None:
     Only called for a test that pinned this flag to ``kept`` itself, which is
     what makes "the gate" this flag. The same bar as :func:`reworded_title`
     applies to the result: no hedge left, no dangling conjunction, never empty,
-    no removed state.
+    no removed state. A snake_case title is read with ``_`` as the space
+    (``nav_entry_shown_when_flag_on`` becomes ``nav_entry_shown``).
     """
+    return _through_words(title, lambda words: _reworded_pinned_words(words, flag_key, kept))
+
+
+def _reworded_pinned_words(title: str, flag_key: str, kept: str) -> str | None:
     clause = _pinned_clause(kept)
     if "\n" in title or key_in(title, flag_key) or _HEDGES.search(clause.sub("", title, count=1)):
         return None
@@ -1993,6 +2128,117 @@ IDENTICAL_TEST = "identical test"
 #: title says that is what it tests, but that nothing proves fails once the
 #: branch is gone, so it is named rather than deleted. Text: its title.
 OFF_BRANCH_TEST = "off-branch test"
+
+#: The ``bindings`` kind of a same-file test helper named for flags
+#: (``renderWithFlag``) that the run took a parameter from: it no longer takes
+#: a flag, and no new name can be chosen for it soundly. Text: the helper as
+#: it is now called, ``renderWithFlag()``, ``renderWithGates(ui)``.
+STALE_HELPER = "stale helper name"
+
+#: The words of a helper's name that say it takes a flag.
+_HELPER_FLAG_WORDS = frozenset({"flag", "flags", "feature", "features", "toggle", "toggles", "gate", "gates"})
+_PLURAL_FLAG_WORDS = frozenset({"flags", "features", "toggles", "gates"})
+#: Parameter names that may carry any override, a flag among them.
+_OVERRIDE_BAGS = frozenset({"overrides", "options", "opts", "props", "config"})
+
+
+def stale_helpers(before: str, after: str, language: str) -> list[str]:
+    """Each same-file helper of a test file whose name speaks of flags
+    (``renderWithFlag``, ``renderWithGates``) and that lost a parameter, or a
+    destructured option, between ``before`` and ``after``: the run took out
+    the flag it was handed, so its name describes something it no longer
+    does. Named as it is now called, ``name(param, …)``, in source order.
+    One that may still take a flag is left out: a parameter or option left
+    is named for flags, or is a generic bag of overrides (``overrides``,
+    ``options``, ``opts``, ``props``, ``config``), or the name is plural
+    (``renderWithFlags``) and options are left (``renderWithFlags({ darkMode })``
+    lost ``envCompare`` and still holds). ``renderGate({ plan })``, which lost
+    ``ssoFlag``, is listed.
+
+    A helper is a ``function`` declaration or a ``const``/``let`` bound to a
+    function, found by its name, which must be declared once on each side.
+    Renaming one would mean choosing a new name, which nothing here can do
+    soundly, so they are only listed.
+    """
+    old = _helpers(before, language)
+    new = _helpers(after, language)
+    found = []
+    for name, (_start, params) in sorted(new.items(), key=lambda item: item[1][0]):
+        if name not in old or not _HELPER_FLAG_WORDS & set(_words(name)):
+            continue
+        was = old[name][1]
+        lost = len(params) < len(was) or any(
+            len(members) < len(before_members) for (_l, members), (_b, before_members) in zip(params, was)
+        )
+        # A parameter or option named for flags, or a generic bag of
+        # overrides, may still carry one, and so may the options of a helper
+        # whose plural name speaks of several (``renderWithFlags({ darkMode })``).
+        plural = bool(_HELPER_FLAG_WORDS & set(_words(name)) & _PLURAL_FLAG_WORDS)
+        still = any(
+            _HELPER_FLAG_WORDS & set(_words(label))
+            or label.lower() in _OVERRIDE_BAGS
+            or any(_HELPER_FLAG_WORDS & set(_words(member)) for member in members)
+            or (plural and members)
+            for label, members in params
+        )
+        if lost and not still:
+            found.append(f"{name}({', '.join(label for label, _m in params)})")
+    return found
+
+
+def _helpers(source: str, language: str) -> dict[str, tuple[int, list[tuple[str, tuple[str, ...]]]]]:
+    """``{name: (start byte, [(parameter label, pattern members), …])}`` for
+    each function the file declares under a name it declares once. A label is
+    the parameter's name (``{…}`` for an object pattern, whose members are
+    the names it binds; none for any other)."""
+    data = source.encode("utf-8")
+    root = _parse(source, language)
+    seen: Counter[str] = Counter()
+    found: dict[str, tuple[int, list[tuple[str, tuple[str, ...]]]]] = {}
+    for node in _walk(root):
+        function, name = None, None
+        if node.type in ("function_declaration", "generator_function_declaration"):
+            function, name = node, node.child_by_field_name("name")
+        elif node.type == "variable_declarator":
+            value = node.child_by_field_name("value")
+            if value is not None and value.type in ("arrow_function", "function_expression", "function"):
+                function, name = value, node.child_by_field_name("name")
+        if function is None or name is None or name.type != "identifier":
+            continue
+        label = _text(name, data)
+        seen[label] += 1
+        parameters = function.child_by_field_name("parameters")
+        if parameters is not None:
+            nodes = [p for p in parameters.named_children if p.type != "comment"]
+        else:
+            single = function.child_by_field_name("parameter")
+            nodes = [single] if single is not None else []
+        found[label] = (node.start_byte, [_parameter_shape(p, data) for p in nodes])
+    return {name: value for name, value in found.items() if seen[name] == 1}
+
+
+def _parameter_shape(parameter: Node, data: bytes) -> tuple[str, tuple[str, ...]]:
+    """A parameter's name as a call reads it, and the names its object
+    pattern binds (none when it is not one)."""
+    target = parameter
+    if parameter.type in ("required_parameter", "optional_parameter"):
+        target = parameter.child_by_field_name("pattern") or parameter
+    if target.type == "assignment_pattern":
+        target = target.child_by_field_name("left") or target
+    if target.type == "object_pattern":
+        members = []
+        for member in target.named_children:
+            if member.type == "comment":
+                continue
+            name = member
+            if member.type in ("object_assignment_pattern", "pair_pattern"):
+                name = member.child_by_field_name("left") or member.child_by_field_name("key") or member
+            members.append(_text(name, data))
+        return "{…}", tuple(members)
+    if target.type in ("identifier", "rest_pattern"):
+        return _text(target, data), ()
+    return "…", ()
+
 
 #: Testing Library queries: ``getByText``, ``queryAllByRole``, ``findByLabelText``…
 _QUERY = re.compile(r"^(get|query|find)(All)?By(Text|Role|LabelText|PlaceholderText|DisplayValue|AltText|Title|TestId)$")

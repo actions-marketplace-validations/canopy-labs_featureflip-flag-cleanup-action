@@ -96,7 +96,7 @@ from dataclasses import dataclass
 
 from tree_sitter import Node
 
-from flag_cleanup import ts_option_params, ts_tests
+from flag_cleanup import inert_calls, ts_option_params, ts_tests
 from flag_cleanup.ts_param_pins import _calls as _pin_calls
 from flag_cleanup.ts_param_pins import find_parameter_pins, pinned_calls
 from flag_cleanup.ts_syntax import _parse, _walk
@@ -146,6 +146,16 @@ class TrimmedTest:
     statements: int
     texts: tuple[str, ...]
     flag_key: str = ""
+    #: Whether the title says THIS flag is off, in the words a deletion on
+    #: the title alone accepts (:func:`_names_this_flag_off`,
+    #: :func:`_loosely_names_this_flag_off`): that alternative then goes from
+    #: the title (:func:`~flag_cleanup.ts_tests.reworded_trimmed`).
+    retitle: bool = False
+    #: ``(cut, texts)`` with a setup call the cut part alone used added
+    #: (:func:`_overridden_setup`), or ``None``. Tried first; when the body no
+    #: longer matches it (the run edited that call), the trim falls back to
+    #: ``cut`` and ``texts``: the setup is an extra, never a reason not to trim.
+    extended: tuple[tuple[int, ...], tuple[str, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -360,9 +370,11 @@ def decide(
         elif isinstance(decision, str):
             decisions.append(UndecidedTest(identity.callee, identity.title, identity.ordinal, decision))
         else:
-            cut, count, texts = decision
+            cut, count, texts, extended, retitle = decision
             decisions.append(
-                TrimmedTest(identity.callee, identity.title, identity.ordinal, cut, count, texts, flag_key)
+                TrimmedTest(
+                    identity.callee, identity.title, identity.ordinal, cut, count, texts, flag_key, retitle, extended
+                )
             )
     decided = {(d.callee, d.title, d.ordinal) for d in decisions}
     decisions.extend(
@@ -375,6 +387,54 @@ def premise_titles(decisions: list[Decision]) -> frozenset[str]:
     """The titles whose premise :func:`~flag_cleanup.ts_tests.rename_kept_titles`
     drops (:class:`PremiseTest`)."""
     return frozenset(d.title for d in decisions if isinstance(d, PremiseTest))
+
+
+def trimmed_titles(decisions: list[Decision]) -> frozenset[str]:
+    """The titles of trimmed tests that say this flag is off, whose removed
+    alternative :func:`~flag_cleanup.ts_tests.rename_kept_titles` drops
+    (:attr:`TrimmedTest.retitle`)."""
+    return frozenset(d.title for d in decisions if isinstance(d, TrimmedTest) and d.retitle)
+
+
+def kept_subject_titles(
+    source: str, language: str, flag_key: str, kept: str, default: FlagDefault = FlagDefault()
+) -> frozenset[str]:
+    """The titles of leaf tests in ``source`` (the file before the run)
+    saying a bare flag is in the KEPT state ("renders the tab when flag on",
+    ``nav_entry_shown_when_flag_on``) whose group sets this flag and no
+    other: the same evidence on which a test saying "the flag is off" is
+    deleted (:func:`_loosely_names_this_flag_off`). Such a "flag" is this one
+    even where the test's code spells the word for something else (a page
+    about flags), so :func:`~flag_cleanup.ts_tests.rename_kept_titles` may
+    drop its clause; every other condition of that rename still applies.
+    """
+    if kept not in ts_tests._STATES:
+        return frozenset()
+    data = source.encode("utf-8")
+    root = _parse(source, language)
+    clause = ts_tests._pinned_clause(kept)
+    # Only a title the rename could take is judged: the group's evidence
+    # walks its code and helpers, once per test.
+    titled = [
+        (node, callee, title) for node, callee, title in _titled_tests(root, data)
+        if clause.search(ts_tests._snake_words(title) or title)
+    ]
+    if not titled:
+        return frozenset()
+    every = _titled_tests(root, data)
+    file = _File(root, data)
+    calls = pinned_calls(source, language, flag_key)
+    context = _Context(
+        file, data, flag_key, calls, default, "true" if kept == "false" else "false", kept, frozenset()
+    )
+    found = set()
+    for node, callee, title in titled:
+        if "describe" in callee.split(".")[0] or any(o.id != node.id and _contains(node, o) for o, _c, _t in every):
+            continue
+        group = _group(node, root, data)
+        if _loosely_names_this_flag_off(title, group, root, context, state=kept):
+            found.add(title)
+    return frozenset(found)
 
 
 def stripped_tests(
@@ -717,10 +777,17 @@ def _apply_trims(source: str, language: str, trims: list[TrimmedTest], titles: l
 def _trim_spans(statements: list[Node], trim: TrimmedTest, data: bytes) -> list[tuple[int, int]] | None:
     if len(statements) != trim.statements:
         return None
-    if tuple(_loose(_text(statements[i], data), trim.flag_key) for i in trim.cut) != trim.texts:
-        return None
+    for cut, texts in [*([trim.extended] if trim.extended else []), (trim.cut, trim.texts)]:
+        if tuple(_loose(_text(statements[i], data), trim.flag_key) for i in cut) == texts:
+            spans = _cut_spans(statements, cut, data)
+            if spans is not None:
+                return spans
+    return None
+
+
+def _cut_spans(statements: list[Node], cut: tuple[int, ...], data: bytes) -> list[tuple[int, int]] | None:
     runs: list[list[int]] = []
-    for index in trim.cut:
+    for index in cut:
         if runs and runs[-1][-1] == index - 1:
             runs[-1].append(index)
         else:
@@ -903,7 +970,11 @@ def _contrast(root, data, language, flag_key, untreated, default, titled):
         # kept branch under a title or assertions about the removed one.
         trim = _clean_split(preamble_of[node.id], parts, context)
         if trim is not None:
-            found.append((node, trim))
+            retitle = not ts_tests.hedged(title) and (
+                _names_this_flag_off(title, group, root, context)
+                or _loosely_names_this_flag_off(title, group, root, context)
+            )
+            found.append((node, (*trim, retitle)))
         elif opposed:
             found.append((node, UNSPLITTABLE))
     return found
@@ -1612,7 +1683,9 @@ def _names_this_flag_off(title: str, group: Node, root: Node, context: _Context)
     return any(pattern.search(text) for text in texts)
 
 
-def _loosely_names_this_flag_off(title: str, group: Node, root: Node, context: _Context) -> bool:
+def _loosely_names_this_flag_off(
+    title: str, group: Node, root: Node, context: _Context, state: str | None = None
+) -> bool:
     """Whether ``title`` says a flag is off in words that may be this flag's
     but are not only its key's, in a group that sets this flag and no other
     (:func:`_keys_set_directly`), for a test deleted on its title alone and
@@ -1635,14 +1708,16 @@ def _loosely_names_this_flag_off(title: str, group: Node, root: Node, context: _
 
     A UI noun ("the archive toggle off") is never the subject, nor a
     qualified one ("the beta flag"). Between the subject and the state only
-    verbs of being may stand.
+    verbs of being may stand. ``state`` is the literal whose words the title
+    must say, the removed one (``context.untreated``) unless given:
+    :func:`kept_subject_titles` asks the same of the KEPT state.
     """
     if ts_tests.hedged(title):
         return False
     flag_key = context.flag_key
     if _keys_set_directly(group, root, context) != {flag_key} or _sets_an_unread_key(group, root, context):
         return False
-    state = rf"[\s_-]+(?:{ts_tests._STATES[context.untreated]})\b"
+    state = rf"[\s_-]+(?:{ts_tests._STATES[state or context.untreated]})\b"
     words = ts_tests._key_words(flag_key)
     siblings = [key for key in context.default.siblings if key != flag_key]
     texts = {title, ts_tests.as_prose(title)}
@@ -2216,15 +2291,344 @@ def _clean_split(preamble: list[Node], parts: list[_Part], context: _Context):
                 return None
             if after and name not in allowed:
                 return None
-    stranded = _stranded_locals([s for s in order if s not in cut], cut, data)
-    if stranded is None:
+    def trimmed(cut: list[Node]):
+        stranded = _stranded_locals([s for s in order if s not in cut], cut, data)
+        if stranded is None:
+            return None
+        ordered = sorted([*cut, *stranded], key=lambda s: index[s.id])
+        return (
+            tuple(index[s.id] for s in ordered),
+            tuple(_loose(_unpinned_text(s, context), context.flag_key) for s in ordered),
+        )
+
+    base = trimmed(cut)
+    if base is None:
         return None
-    ordered = sorted([*cut, *stranded], key=lambda s: index[s.id])
-    return (
-        tuple(index[s.id] for s in ordered),
-        len(order),
-        tuple(_loose(_unpinned_text(s, context), context.flag_key) for s in ordered),
+    # The setup only the cut part used is an extra: it goes when the trim
+    # still holds with it, and never stops one that holds without it.
+    setup = _overridden_setup(preamble, parts, context)
+    extended = trimmed([*cut, setup]) if setup is not None else None
+    return (base[0], len(order), base[1], extended)
+
+
+def _overridden_setup(preamble: list[Node], parts: list[_Part], context: _Context) -> Node | None:
+    """The setup call that only a cut part used: the last statement before
+    the test's first render, when the removed-branch part comes right after
+    it and the kept-branch part right after that starts by overwriting what
+    it set (``mockConfigs([dev, prod])`` … ``unmount()``,
+    ``mockConfigs([dev])`` …). Left in, it is dead.
+
+    "Overwriting" is known, never guessed from a shared callee: both
+    statements set the whole return of the same mock
+    (:func:`_overwritten_mock`). A shallow merge (``setState``), a keyed
+    write (``setQueryData``, ``stubEnv``), a queued answer
+    (``mockReturnValueOnce``) or a handler list (``server.use``) adds to what
+    the first call set, so the call stays.
+    """
+    if not preamble or len(parts) < 2 or parts[0].value != _REMOVED or parts[1].value != _KEPT:
+        return None
+    setup, again = preamble[-1], parts[1].statements[0]
+    target = _overwritten_mock(setup, context)
+    if target is None or target != _overwritten_mock(again, context):
+        return None
+    # Its arguments run with it: one that may write state the kept part
+    # reads (a factory's sequence, a record store) keeps the call.
+    return setup if _evaluates_quietly(setup, context) else None
+
+
+#: Members that replace a mock's whole answer: what one call sets, the next
+#: replaces. The ``…Once`` forms queue instead, so they are not here.
+_OVERWRITING = frozenset({"mockReturnValue", "mockImplementation", "mockResolvedValue", "mockRejectedValue"})
+
+
+def _overwritten_mock(statement: Node, context: _Context) -> str | None:
+    """What ``statement`` replaces the whole answer of, or ``None``: the
+    receiver's text, whitespace out, of a statement that is one call to an
+    :data:`_OVERWRITING` member (``vi.mocked(useConfigs).mockReturnValue(…)``),
+    or ``helper()`` for a call to a function of the same file declared once
+    whose body is one such statement and nothing else, on a receiver that
+    reads none of its parameters."""
+    data = context.data
+    call = _single_call(statement)
+    if call is None:
+        return None
+    callee = call.child_by_field_name("function")
+    if callee is None:
+        return None
+    receiver = _overwrite_receiver(callee, data)
+    if receiver is not None:
+        return _tokens(receiver, data)
+    if callee.type != "identifier" or _text(callee, data) not in context.file.local_functions:
+        return None
+    name = _text(callee, data)
+    helper = _declared_once(statement, name, data)
+    if helper is None:
+        return None
+    body = helper.child_by_field_name("body")
+    if body is None:
+        return None
+    if body.type == "statement_block":
+        inner = _plain(body)
+        if len(inner) != 1:
+            return None
+        only = inner[0]
+        if only.type == "return_statement":
+            returned = _plain(only)
+            only = returned[0] if len(returned) == 1 else None
+        elif only.type == "expression_statement":
+            only = _single_call(only)
+        else:
+            only = None
+    else:
+        only = body
+    if only is None or only.type != "call_expression":
+        return None
+    inner_callee = only.child_by_field_name("function")
+    receiver = _overwrite_receiver(inner_callee, data) if inner_callee is not None else None
+    if receiver is None:
+        return None
+    parameters = helper.child_by_field_name("parameters") or helper.child_by_field_name("parameter")
+    names = {
+        _text(n, data) for n in (_walk(parameters) if parameters is not None else [])
+        if n.type in ("identifier", "shorthand_property_identifier_pattern")
+    }
+    if any(n.type == "identifier" and _text(n, data) in names for n in _walk(receiver)):
+        return None
+    return f"{name}()"
+
+
+def _tokens(node: Node, data: bytes) -> str:
+    """``node`` as its sequence of leaf tokens: whitespace between tokens
+    dropped, whitespace inside a string kept."""
+    return "\x00".join(_text(leaf, data) for leaf in _walk(node) if not leaf.child_count)
+
+
+def _evaluates_quietly(statement: Node, context: _Context) -> bool:
+    """Whether every argument the setup call ``statement`` evaluates, and,
+    through a same-file helper, every argument of the overwriting call in
+    it, is quiet (:func:`_quiet`)."""
+    data = context.data
+    call = _single_call(statement)
+    if call is None:
+        return False
+    callees = [call]
+    callee = call.child_by_field_name("function")
+    if callee is not None and callee.type == "identifier":
+        helper = _declared_once(statement, _text(callee, data), data)
+        body = helper.child_by_field_name("body") if helper is not None else None
+        if body is None or not _quiet_defaults(helper, context, frozenset()):
+            return False
+        callees.extend(n for n in _walk(body) if n.type == "call_expression" and _overwrite_receiver(
+            n.child_by_field_name("function") or n, data) is not None)
+    for each in callees:
+        arguments = each.child_by_field_name("arguments")
+        if arguments is not None and not all(_quiet(a, context, frozenset()) for a in _plain(arguments)):
+            return False
+    return True
+
+
+#: Operators whose evaluation calls nothing of the program's.
+_QUIET_OPERATORS = frozenset({"===", "!==", "&&", "||", "??", "!", "typeof"})
+
+
+def _quiet(value: Node, context: _Context, seen: frozenset[str]) -> bool:
+    """Whether evaluating ``value`` writes nothing anything else reads: an
+    inert value (:func:`_inert`); an array or object literal, a strict
+    comparison, a logical or conditional expression of quiet parts; a call
+    to a name the customer declared side-effect free; or a call to a
+    function of the same file, declared once, whose body only returns a
+    quiet value. A factory from another file may count a sequence or fill a
+    store, so it is quiet only when declared."""
+    data = context.data
+    if _inert(value, data):
+        return True
+    kind = value.type
+    if kind in ("parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"):
+        return bool(value.named_children) and _quiet(value.named_children[0], context, seen)
+    if kind == "spread_element":
+        # Spreading runs an iterator (`[...it]`) or getters (`{...obj}`):
+        # only a literal, or a const of the file bound to one, is known not to.
+        operand = value.named_children[0] if value.named_children else None
+        if operand is not None and operand.type == "identifier":
+            operand = _const_literal(value, _text(operand, data), data)
+        return operand is not None and operand.type in ("array", "object") and _quiet(operand, context, seen)
+    if kind == "array":
+        return all(_quiet(c, context, seen) for c in value.named_children if c.type != "comment")
+    if kind == "object":
+        for member in value.named_children:
+            if member.type == "pair":
+                key = member.child_by_field_name("key")
+                if key is not None and key.type == "computed_property_name":
+                    return False
+                if not _quiet(member.child_by_field_name("value"), context, seen):
+                    return False
+            elif member.type == "spread_element":
+                if not _quiet(member, context, seen):
+                    return False
+            elif member.type not in ("shorthand_property_identifier", "method_definition", "comment"):
+                return False
+        return True
+    if kind == "unary_expression" and value.child_by_field_name("operator") is not None and _text(
+        value.child_by_field_name("operator"), data
+    ) == "-":
+        return all(c.type == "number" for c in value.named_children)
+    if kind in ("binary_expression", "unary_expression"):
+        operator = value.child_by_field_name("operator")
+        return (
+            operator is not None
+            and _text(operator, data) in _QUIET_OPERATORS
+            and all(_quiet(c, context, seen) for c in value.named_children)
+        )
+    if kind == "ternary_expression":
+        return all(_quiet(c, context, seen) for c in value.named_children)
+    if kind != "call_expression":
+        return False
+    callee = value.child_by_field_name("function")
+    arguments = value.child_by_field_name("arguments")
+    if callee is None or arguments is None or arguments.type != "arguments":
+        return False
+    if not all(_quiet(a, context, seen) for a in _plain(arguments)):
+        return False
+    name = re.sub(r"\s", "", _text(callee, data))
+    # A name the file binds itself is judged by what it binds, whatever a
+    # declared name elsewhere would allow.
+    own = (
+        callee.type == "identifier"
+        and name in context.file.declared
+        and name not in context.file.imported
+        and name not in _GLOBALS
     )
+    if not own and (name in _INERT_CALLS or name in inert_calls.declared()):
+        return True
+    if not own or name in seen:
+        return False
+    helper = _declared_once(value, name, data)
+    body = helper.child_by_field_name("body") if helper is not None else None
+    if body is None or helper.type not in ("arrow_function", "function_expression", "function",
+                                            "function_declaration"):
+        return False
+    if not _quiet_defaults(helper, context, seen | {name}):
+        return False
+    if body.type == "statement_block":
+        inner = _plain(body)
+        if len(inner) != 1 or inner[0].type != "return_statement" or len(_plain(inner[0])) != 1:
+            return False
+        body = _plain(inner[0])[0]
+    return _quiet(body, context, seen | {name})
+
+
+def _quiet_defaults(function: Node, context: _Context, seen: frozenset[str]) -> bool:
+    """Whether every default of ``function``'s parameters, destructured ones
+    included, is quiet: a default runs at call time (``id = ++n``)."""
+    parameters = function.child_by_field_name("parameters") or function.child_by_field_name("parameter")
+    if parameters is None:
+        return True
+    for node in _walk(parameters):
+        default = None
+        if node.type in ("required_parameter", "optional_parameter"):
+            default = node.child_by_field_name("value")
+        elif node.type in ("assignment_pattern", "object_assignment_pattern"):
+            default = node.child_by_field_name("right")
+        if default is not None and not _quiet(default, context, seen):
+            return False
+    return True
+
+
+def _const_literal(anywhere: Node, name: str, data: bytes) -> Node | None:
+    """The array or object literal ``name`` is bound to, when the file binds
+    it once, by ``const``, and never assigns it."""
+    root = _root(anywhere)
+    found = [
+        n for n in _walk(root)
+        if n.type == "variable_declarator"
+        and (label := n.child_by_field_name("name")) is not None
+        and label.type == "identifier"
+        and _text(label, data) == name
+    ]
+    if len(found) != 1 or not _is_const(found[0], data) or _assigned(root, name, data):
+        return None
+    value = found[0].child_by_field_name("value")
+    return value if value is not None and value.type in ("array", "object") else None
+
+
+def _root(node: Node) -> Node:
+    while node.parent is not None:
+        node = node.parent
+    return node
+
+
+def _is_const(declarator: Node, data: bytes) -> bool:
+    parent = declarator.parent
+    return (
+        parent is not None
+        and parent.type == "lexical_declaration"
+        and parent.child_count > 0
+        and _text(parent.children[0], data) == "const"
+    )
+
+
+def _assigned(root: Node, name: str, data: bytes) -> bool:
+    """Whether the file assigns ``name`` anywhere: ``=``, ``+=``, ``++``, a
+    destructuring target (``({ name } = o)``, ``[name] = a``,
+    ``({ x: name } = o)``) or a ``for (name of …)`` / ``for (name in …)``."""
+    for node in _walk(root):
+        target = None
+        if node.type in ("assignment_expression", "augmented_assignment_expression", "for_in_statement"):
+            target = node.child_by_field_name("left")
+        elif node.type == "update_expression":
+            target = node.child_by_field_name("argument")
+        if target is None:
+            continue
+        if node.type == "for_in_statement" and node.child_by_field_name("kind") is not None:
+            continue  # `for (const x of …)` declares a new binding.
+        for inner in _walk(target):
+            if inner.type in ("identifier", "shorthand_property_identifier_pattern") and _text(inner, data) == name:
+                parent = inner.parent
+                # `{ name: x }` targets `x`; `name` there is only the key.
+                if parent is not None and parent.type == "pair_pattern" and parent.child_by_field_name("key") == inner:
+                    continue
+                return True
+    return False
+
+
+def _single_call(statement: Node) -> Node | None:
+    """The call an expression statement is, and nothing else; ``None`` otherwise."""
+    if statement.type != "expression_statement" or len(_plain(statement)) != 1:
+        return None
+    call = _plain(statement)[0]
+    return call if call.type == "call_expression" else None
+
+
+def _overwrite_receiver(callee: Node, data: bytes) -> Node | None:
+    """The object of ``callee`` when it is ``<object>.<an overwriting member>``."""
+    if callee.type != "member_expression":
+        return None
+    member = callee.child_by_field_name("property")
+    if member is None or _text(member, data) not in _OVERWRITING:
+        return None
+    return callee.child_by_field_name("object")
+
+
+def _declared_once(anywhere: Node, name: str, data: bytes) -> Node | None:
+    """The function ``name`` is declared as, when the file declares that name
+    exactly once (a ``function``, or a ``const`` bound to one) and never
+    assigns it."""
+    root = _root(anywhere)
+    found = []
+    for node in _walk(root):
+        if node.type in ("function_declaration", "generator_function_declaration"):
+            label = node.child_by_field_name("name")
+            if label is not None and _text(label, data) == name:
+                found.append(node)
+        elif node.type == "variable_declarator":
+            label = node.child_by_field_name("name")
+            if label is not None and label.type == "identifier" and _text(label, data) == name:
+                value = node.child_by_field_name("value")
+                function = value is not None and value.type in ("arrow_function", "function_expression", "function")
+                found.append(value if function and _is_const(node, data) else node)
+    if len(found) != 1 or found[0].type == "variable_declarator" or _assigned(root, name, data):
+        return None
+    return found[0]
 
 
 #: Calls whose result a test binds without anything else depending on the

@@ -4817,7 +4817,16 @@ def _evaluated_mapper(config: Path) -> list[tuple[str, str | None]] | None:
 
 
 #: What a test-runner configuration spells when it runs test files in one shared module registry.
-_SHARED_REGISTRY = re.compile(r"\bisolate\b[\"']?\s*:\s*false\b|--no-isolate\b|\bbun\s+test\b")
+#: Any ``isolate`` option not spelled as a literal ``true`` counts: a computed
+#: value (``isolate: !process.env.CI``), a shorthand property bound elsewhere
+#: (``{ isolate }``), and the CLI's ``--isolate=false`` and
+#: ``--poolOptions.<pool>.isolate=false``.
+_SHARED_REGISTRY = re.compile(
+    r"\bisolate\b[\"']?\s*:(?!\s*true\b)"
+    r"|\bisolate\b[\"']?\s*[,}]"
+    r"|--no-isolate\b|--(?:poolOptions\.[\w-]+\.)?isolate[=\s](?!\s*true\b)"
+    r"|\bbun\s+test\b"
+)
 
 
 def _isolated(repo_dir: str) -> bool:
@@ -5329,3 +5338,256 @@ def _refusals(
             reasons.sort()
             out[path] = reasons[0][1] + (f" (and {len(reasons) - 1} more)" if len(reasons) > 1 else "")
     return out
+
+
+def confined(repo_dir: str, paths: list[str], targets: set[str]) -> list[str]:
+    """The files among ``paths`` whose module mocks cannot act on a file of
+    ``targets`` (resolved paths), for a run whose customer declares that
+    each test file runs in a module registry of its own (the
+    ``isolated-test-mocks`` input, :func:`ts_key_mocks.isolating`).
+
+    A file is confined when it is a test file by name, no file of the
+    checkout may load it (:class:`_MayLoad`: a test file another one
+    imports runs in that one's registry too), it is no setup file, nothing a setup file loads and no
+    file under a ``__mocks__`` directory (loaded in place of a module, in
+    whatever test loads that), and its own loads reach no target
+    (:class:`_Reach`: an import this cannot resolve, a computed one or a
+    glob counts as reaching). Setup files are not excused: none is confined
+    when the setup files are not known (a config this cannot read, or one
+    loading a module of the checkout that spells a setup option), when any
+    setup file's loads reach a target (it runs in every test file's registry
+    and can load the read after that file's mocks are in place), or when a
+    runner config spells one shared registry (``isolate: false``, Mocha,
+    ``bun test``), whatever the input says."""
+    if not paths:
+        return []
+    state = _checkout(repo_dir)
+    state.refresh()
+    with cross_file_ts.keeping_package_answers(state.packages):
+        if state.setups is False:
+            state.setups = wt.setup_files(repo_dir)
+        setups = state.setups
+        if setups is None or _configs_load_local(repo_dir) or not _isolated(repo_dir):
+            return []
+        files = state.files
+        every = [p for p in state.listing if p.endswith(ts_scope.FAMILY_EXTENSIONS)]
+        reach = _Reach(files, repo_dir, set(targets))
+        if any(reach.reaches(str(Path(p).resolve())) for p in every if wt._setup_file(p, setups)):
+            return []
+        closure = _setup_closure(every, files, setups, repo_dir)
+        loads = _MayLoad(files, reach, setups)
+        out: list[str] = []
+        for path in paths:
+            resolved = str(Path(path).resolve())
+            if (
+                not wt.is_test_path(resolved)
+                or wt._setup_file(resolved, setups)
+                or resolved in closure
+                or "__mocks__" in Path(resolved).parts
+                or resolved not in state.texts
+                or loads.may_load(resolved)
+                or reach.reaches(resolved)
+            ):
+                continue
+            out.append(path)
+        return out
+
+
+#: Loads naming files by a pattern: Vite's glob and webpack's contexts.
+_GLOB_CALL = re.compile(r"import\.meta\.glob(?:Eager)?\b")
+_CONTEXT_CALL = re.compile(r"(?:require\.context|import\.meta\.webpackContext)\b")
+_LITERAL = r"""(?:'([^'\\\n]*)'|"([^"\\\n]*)"|`([^`$\\]*)`)"""
+_GLOB_ARGUMENT = re.compile(
+    r"\s*(?:<[^<>()]*>)?\s*\(\s*(?:" + _LITERAL + r"|\[((?:\s*" + _LITERAL + r"\s*,?)*)\])\s*[,)]"
+)
+_CONTEXT_ARGUMENT = re.compile(r"\s*\(\s*" + _LITERAL + r"\s*[,)]")
+#: A glob's options object, read only when it is plain: keys, and values that
+#: are booleans, string literals or one flat object of those.
+_GLOB_SCALAR = r"""(?:true|false|'[^'\\\n]*'|"[^"\\\n]*")"""
+_GLOB_ENTRY = r"""\s*['"]?[\w$]+['"]?\s*:\s*"""
+_GLOB_OPTIONS = re.compile(
+    r"\s*\{(?:" + _GLOB_ENTRY + r"(?:" + _GLOB_SCALAR + r"|\{(?:" + _GLOB_ENTRY + _GLOB_SCALAR
+    + r"\s*,?)*\s*\})\s*,?)*\s*\}\s*,?\s*\)"
+)
+_LITERALS = re.compile(_LITERAL)
+_PLAIN_LITERAL = r"""(?:'[^'\n]*'|"[^"\n]*"|`[^`$]*`)"""
+#: A type argument, one level of parentheses deep (``<typeof import('./m')>``).
+_TYPE_ARGUMENT = r"(?:<[^<>()]*(?:\([^()]*\)[^<>()]*)*>)?"
+#: A load whose specifier this cannot read: ``import``/``require`` (or a
+#: runner's ``importActual``…, typed or not) not given one whole literal, code
+#: built from a string, and the loaders a call cannot be read through.
+_UNREAD_LOAD = re.compile(
+    r"(?<![\w$.])(?:import|require)\s*\((?!\s*" + _PLAIN_LITERAL + r"\s*[,)])"
+    r"|(?<![\w$])(?:import|require)(?:Actual|Mock)(?![\w$])(?!\s*" + _TYPE_ARGUMENT
+    + r"\s*\(\s*" + _PLAIN_LITERAL + r"\s*[,)])"
+    r"|(?<![\w$])(?:eval|__non_webpack_require__|createRequire)(?![\w$])"
+    r"|(?<![\w$.])(?:Function\s*\(|System\s*[.\[])|\bmodule\s*\.\s*require\b"
+)
+
+
+class _MayLoad:
+    """Which files of the checkout another file may load, failing closed,
+    for :func:`confined`; built once per call from per-file facts kept per
+    text for the run (:func:`_load_facts`). A file may be loaded when:
+
+    * a literal load resolves to it, or names its last segment and no
+      resolver reads it (a runner's alias may send it there);
+    * a runner alias's target spells that segment, or a runner config cannot
+      be read (every alias then may);
+    * a glob or a context in another file may match it (:func:`_load_facts`);
+    * test code (a file named as a test, a ``__mocks__`` file, a stub, or a
+      module only test code loads) loads by a specifier this cannot read.
+
+    A load this cannot read in application code is not followed: the
+    customer's declaration covers it (no test file is loaded by another
+    file), and following it would refuse every repository that loads its
+    locales by a computed import."""
+
+    def __init__(self, files: ts_scope.Files, reach: "_Reach", setups: frozenset[str]) -> None:
+        self.files = files
+        self.anything = reach.every is None
+        self.alias_values = [a.value for a in reach.aliases if a.value is not None]
+        self.globs: list[tuple[str, re.Pattern[str]]] = []
+        self.contexts: list[tuple[str, str]] = []
+        #: Each literal specifier, stripped, with the files spelling it.
+        self.specs: dict[str, list[str]] = {}
+        for loader, text in _texts(files).items():
+            facts = _load_facts(loader, text, files.repo_dir)
+            if facts is None:
+                self.anything = True
+                return
+            globs, contexts, unread = facts
+            self.globs += [(loader, g) for g in globs]
+            self.contexts += [(loader, c) for c in contexts]
+            if unread and _test_code(loader, text, files, setups):
+                self.anything = True
+                return
+            for spec in _file_specs(loader, text, files):
+                self.specs.setdefault(spec.rstrip("/"), []).append(loader)
+
+    def may_load(self, path: str) -> bool:
+        if self.anything:
+            return True
+        segment = _segment(path)
+        if any(segment in value for value in self.alias_values):
+            return True
+        if any(loader != path and glob.fullmatch(path) for loader, glob in self.globs):
+            return True
+        if any(loader != path and path.startswith(base.rstrip("/") + "/") for loader, base in self.contexts):
+            return True
+        for spec, loaders in self.specs.items():
+            if _segment(spec) != segment and not spec.endswith(segment):
+                continue
+            for loader in loaders:
+                if loader == path:
+                    continue
+                target = _resolve(loader, spec, self.files.repo_dir)
+                if target is None or str(Path(target).resolve()) == path:
+                    return True
+        return False
+
+
+def _test_code(path: str, text: str, files: ts_scope.Files, setups: frozenset[str]) -> bool:
+    return (
+        wt.is_test_path(path)
+        or "__mocks__" in Path(path).parts
+        or wt._stubs(path, text)
+        or _test_only(path, files, setups)
+    )
+
+
+def _load_facts(
+    path: str, text: str, repo_dir: str
+) -> tuple[list[re.Pattern[str]], list[str], bool] | None:
+    """``(globs, contexts, unread)`` for one file, kept per text for the run:
+    a pattern for each glob (``import.meta.glob``) matching what it may load,
+    the directory of each context (``require.context``,
+    ``import.meta.webpackContext``: everything under it, whatever its flags
+    and filter say), and whether it loads by a specifier this cannot read
+    (:data:`_UNREAD_LOAD`). ``None`` when a glob or a context may load any
+    file: an argument not spelled as literals, a pattern or a directory not
+    starting with ``.`` or ``/`` (an alias), a glob's ``base`` option or an
+    options object that is not plain (:data:`_GLOB_OPTIONS`), or a pattern :func:`_glob_regex` does
+    not read. A glob pattern is matched whole (``!`` patterns, which only
+    exclude, are skipped); one rooted at ``/`` matches any directory's tail,
+    as the project root is not known."""
+    kept = _state(repo_dir).__dict__.setdefault("load_facts", {})
+    hit = kept.get(path)
+    if hit is not None and hit[0] == text:
+        return hit[1]
+    facts = _read_load_facts(path, text)
+    kept[path] = (text, facts)
+    return facts
+
+
+def _read_load_facts(path: str, text: str) -> tuple[list[re.Pattern[str]], list[str], bool] | None:
+    here = os.path.dirname(path)
+    globs: list[re.Pattern[str]] = []
+    for match in _GLOB_CALL.finditer(text):
+        argument = _GLOB_ARGUMENT.match(text, match.end())
+        if argument is None:
+            return None
+        if argument.group(0).endswith(","):
+            options = _GLOB_OPTIONS.match(text, argument.end())
+            if options is None or re.search(r"\bbase\b", options.group(0)):
+                return None
+        if argument.group(4) is not None:
+            patterns = [next(g for g in m.groups() if g is not None) for m in _LITERALS.finditer(argument.group(4))]
+        else:
+            patterns = [next(g for g in argument.groups()[:3] if g is not None)]
+        for pattern in patterns:
+            if pattern.startswith("!"):
+                continue
+            if not pattern.startswith((".", "/")):
+                return None
+            rooted = pattern.startswith("/") and not pattern.startswith("//")
+            regex = _glob_regex(pattern.lstrip("/") if rooted else os.path.normpath(os.path.join(here, pattern)))
+            if regex is None:
+                return None
+            globs.append(re.compile(r"(?:.*/)?" + regex if rooted else regex))
+    contexts: list[str] = []
+    for match in _CONTEXT_CALL.finditer(text):
+        argument = _CONTEXT_ARGUMENT.match(text, match.end())
+        if argument is None:
+            return None
+        directory = next(g for g in argument.groups() if g is not None)
+        if not directory.startswith((".", "/")):
+            return None
+        contexts.append(os.path.normpath(os.path.join(here, directory)))
+    return globs, contexts, bool(_UNREAD_LOAD.search(text))
+
+
+def _glob_regex(pattern: str) -> str | None:
+    """A regular expression matching what a glob pattern matches, ``None``
+    for one this does not read (a class, an extglob, a nested brace, a brace
+    part climbing out with ``..``, which ``normpath`` cannot collapse)."""
+    out: list[str] = []
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+            continue
+        if pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        c = pattern[i]
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "{":
+            end = pattern.find("}", i)
+            parts = pattern[i + 1 : end].split(",") if end > i else None
+            if parts is None or any(set(p) & set("*?[]{}()|!+@") or ".." in p for p in parts):
+                return None
+            out.append("(?:" + "|".join(re.escape(p) for p in parts) + ")")
+            i = end + 1
+            continue
+        elif c in "[]{}()|":
+            return None
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return "".join(out)
