@@ -8,6 +8,21 @@ has no section here is refused before anything is built. Changes that have not
 been released yet are kept as separate notes and gathered into the version's
 section when it is released.
 
+## 2.28.4
+
+### Fixed
+
+- TypeScript and JavaScript: a gate component, boolean gate, test provider or
+  readiness guard the run unwraps no longer leaves its element's attribute
+  spread over lines when it now fits. `element={<Gate>…</Gate>}` broken over
+  five lines becomes `<Route path="compare" element={<ComparePage />} />` when
+  that fits your Prettier width, and an object property the removal left as
+  `isNew: isNew` is written as the shorthand `isNew`.
+- TypeScript and JavaScript: a one-line element left in parentheses by the
+  removal, in an attribute (`element={(<Page />)}`), a `return` or an arrow
+  body, loses them when the joined line fits your Prettier width (or, without
+  one, your EditorConfig width).
+
 ## 2.28.3
 
 ### Added

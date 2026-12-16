@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flag-cleanup"
-version = "2.28.3"
+version = "2.28.4"
 description = "Featureflip Flag Cleanup Action — deterministic dead/stale flag removal via Piranha (runs in the customer's CI)"
 readme = "README.md"
 license = "Apache-2.0"
@@ -891,7 +891,13 @@ dependencies = [
     # an `&&` or `||` chain (`a && true && <X />`, `a || false || b`) is
     # dropped, keeping the operands and their order. Every engine call builds
     # its rule graph several times faster. No grammar rev moved.
-    "polyglot-piranha==0.73.0",
+    #
+    # 0.74.0. TypeScript, JavaScript: a folded `x: x` pair is written as the
+    # shorthand `x` (an escaped key stays a pair), and a JSX attribute or tag an
+    # unwrap left spread over lines is rejoined when it fits the print width.
+    # A one-line element loses the parentheses around it in an attribute, a
+    # `return` or an arrow body when the joined line fits. No grammar rev moved.
+    "polyglot-piranha==0.74.0",
     # Featureflip public API client (removal-candidates fetch). Floated on
     # major version only — this tool has no other httpx-version-sensitive
     # surface to pin against.

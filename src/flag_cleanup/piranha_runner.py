@@ -4214,7 +4214,11 @@ def _transform_flag_attempt(
         flag_key,
         repo_dir,
         Rewrite,
-        engine=lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir),
+        engine=_marked_element_engine(
+            language,
+            repo_dir,
+            {os.path.abspath(s.path): s.original_content for s in summaries},
+        ),
         in_run=lambda p: _grammar_of(p, language) == language,
         resolve_wrappers=inline_wrappers,
     )
@@ -5763,8 +5767,14 @@ def _unwrap_gates(
             if summary is not None
             else Path(path).read_bytes().decode("utf-8")
         )
+        original = summary.original_content if summary is not None else before
         after, count = ts_gates.unwrap_gates(
-            before, language, flag_key, gates, path, _marked_element_engine(language, repo_dir)
+            before,
+            language,
+            flag_key,
+            gates,
+            path,
+            _marked_element_engine(language, repo_dir, {os.path.abspath(path): original}),
         )
         if not count:
             continue
@@ -5777,10 +5787,40 @@ def _unwrap_gates(
     return result
 
 
-def _marked_element_engine(language: str, repo_dir: str):
+def _marked_element_engine(
+    language: str, repo_dir: str, originals: Mapping[str, str] | None = None
+):
     """The engine call :mod:`flag_cleanup.jsx_unwrap` makes its edits with:
-    the rendered marked-span rules over the given paths, nothing beside them."""
-    return lambda paths, rules: _execute_ctor_param_rules(paths, language, rules, repo_dir)
+    the rendered marked-span rules over the given paths, nothing beside them.
+
+    ``originals`` holds the customer's text of a file, by absolute path, which
+    gives the file its ``print_width`` (:func:`_marked_file_widths`), so the
+    engine can join a layout its edits made unnecessary."""
+    return lambda paths, rules: _execute_ctor_param_rules(
+        paths,
+        language,
+        rules,
+        repo_dir,
+        widths=_marked_file_widths(paths, originals or {}, repo_dir),
+    )
+
+
+def _marked_file_widths(
+    paths: list[str], originals: Mapping[str, str], repo_dir: str
+) -> dict[str, int]:
+    """Each of ``paths``' widths for an engine pass over marked files, as
+    :func:`_print_width_facts` reads it, but off the customer's text in
+    ``originals`` (by absolute path), never the file on disk: a mark is a long
+    identifier, and a width that falls back to the longest line would measure
+    it. A file not in ``originals`` gets only the width its Prettier or
+    EditorConfig configuration names, and a file with neither joins nothing."""
+    widths = {}
+    for path in paths:
+        original = originals.get(os.path.abspath(path), "")
+        width = ts_list_join.line_limit(path, original, repo_dir)
+        if width:
+            widths[path] = width
+    return widths
 
 
 def _unwrap_boolean_gates(
@@ -5795,7 +5835,9 @@ def _unwrap_boolean_gates(
             language,
             gates,
             summary.path,
-            _marked_element_engine(language, repo_dir),
+            _marked_element_engine(
+                language, repo_dir, {os.path.abspath(summary.path): summary.original_content}
+            ),
         )
         if after == summary.content:
             result.append(summary)
@@ -7415,7 +7457,9 @@ def _unwrap_test_providers(
             summary.path,
             repo_dir,
             flag_key,
-            _marked_element_engine(language, repo_dir),
+            _marked_element_engine(
+                language, repo_dir, {os.path.abspath(summary.path): summary.original_content}
+            ),
         )
         if not lines or count_syntax_errors(after, grammar) > count_syntax_errors(
             summary.content, grammar

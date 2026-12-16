@@ -9702,6 +9702,20 @@ served **true** becomes `project && <X />`, and `a || <read> || b` served
 order. A literal at the END of the chain (`a && <read>` served **true**) stays,
 since it gives the chain the value `true` where `a` would give `a`'s own.
 
+When an unwrap leaves a JSX attribute spread over lines it no longer needs,
+the attribute is joined back onto one line if the result fits your width, and
+so is its tag when that attribute was the only reason the tag was broken:
+`element={\n  <Gate>…</Gate>\n}` becomes
+`<Route path="compare" element={<ComparePage />} />`. A one-line element loses
+the parentheses Prettier would not write around it in an attribute, a `return`
+value or an arrow body, under the same width check. The width is your Prettier
+`printWidth`, else EditorConfig's `max_line_length`. In a file the removal
+already rewrote, it falls back to the longest line that file had; in a file
+changed only by the unwrap, nothing is joined without one of those two. A
+Prettier configuration this cannot read joins nothing. An object property the
+removal leaves as `isNew: isNew` is written as the shorthand `isNew`; a key
+spelled with an escape (`\u0061`) stays a pair.
+
 Two leftovers are removed without a mention, since nothing of yours goes with
 them: a label whose last `break label` or `continue label` the fold removed
 (`no-unused-labels`, and TypeScript's TS7028), and a `static { … }` block the
